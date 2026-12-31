@@ -1,4 +1,4 @@
-const CACHE = "ytauto-v5";
+const CACHE = "ytauto-v6";
 const SHARE_CACHE = "ytauto-share-status";
 const SHARE_KEY = "/__share_status";
 const SHELL = ["/", "/styles.css", "/app.js", "/manifest.webmanifest", "/icon.svg", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png", "/fonts/fredoka-latin.woff2", "/fonts/nunito-sans-latin.woff2"];
@@ -78,8 +78,13 @@ self.addEventListener("fetch", (e) => {
     })());
     return;
   }
-  e.respondWith(caches.match(e.request).then((hit) => hit || fetch(e.request).then((res) => {
-    if (res.ok) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(e.request, copy)); }
-    return res;
-  })));
+  e.respondWith((async () => {
+    const cached = await caches.match(e.request);
+    const fresh = fetch(e.request).then((res) => {
+      if (res.ok) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(e.request, copy)); }
+      return res;
+    }).catch(() => null);
+    if (cached) { e.waitUntil(fresh); return cached; }
+    return (await fresh) || Response.error();
+  })());
 });
