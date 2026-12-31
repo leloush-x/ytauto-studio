@@ -706,9 +706,32 @@ function setupPointerEffects() {
   document.addEventListener("pointerleave", () => glow.classList.remove("on"), { passive: true });
 }
 
+async function watchShare() {
+  const q = new URL(location.href).searchParams.get("share");
+  if (!q) return;
+  history.replaceState({}, "", "/");
+  if (q === "empty") { toast("No video came through — try sharing again", 5000); return; }
+  if (q === "failed") { toast("Share upload failed — open the app and upload directly", 5000); return; }
+  if (q !== "uploading") return;
+  toast("Uploading shared video…", 4000);
+  let lastPct = -1, lastState = "";
+  for (let i = 0; i < 900; i++) {
+    let st = null;
+    try { const c = await caches.open("ytauto-share-status"); const r = await c.match("/__share_status"); if (r) st = await r.json(); } catch {}
+    if (st && st.state === "uploading") {
+      const pct = Number(st.pct) || 0;
+      if (pct !== lastPct) { lastPct = pct; toast(`Uploading shared video… ${pct}%`, 2500); }
+      lastState = "uploading";
+    }
+    if (st && st.state === "done" && st.jobId) { toast("Shared video uploaded", 3500); location.replace(`/?job=${st.jobId}`); return; }
+    if (st && st.state === "failed") { toast("Share failed: " + (st.error || "try uploading in the app"), 8000); return; }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  toast("Share upload is taking too long — check the app", 6000);
+}
+
 async function handleDeepLinks() {
   const u = new URL(location.href); const jobId = Number(u.searchParams.get("job"));
-  if (u.searchParams.get("share") === "failed") toast("Share upload failed — open the app and upload directly", 5000);
   if (u.searchParams.get("oauth") === "ok") { toast("Google connected", 4000); loadChannel(true); }
   if (jobId) {
     try {
@@ -731,4 +754,5 @@ $("#photosPick").addEventListener("click", runPhotosPicker);
 splitTitle($("#channelTitle"), $("#channelTitle").textContent);
 setupReveal(); setupTheme(); setupPointerEffects(); initFire();
 setupNav(); setupUpload(); setupSettings(); setupInstall();
+watchShare().catch(() => {});
 refresh().then(handleDeepLinks).then(loadChannel).catch((e) => { if (e.message !== "Login required") toast(e.message, 5000); });
