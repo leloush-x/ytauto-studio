@@ -1,0 +1,54 @@
+namespace ytbot
+
+// Configuration loading: environment variables first, then key=value lines in .env.
+
+pub fn load_setting(key: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    match std.sys.Env.var(key) {
+        .Some(t) => {
+            if (!t.is_empty()) {
+                return t
+            }
+        }
+        .None => {}
+    }
+    if (std.sys.Fs.exists(".env")?) {
+        let txt: str = std.sys.Fs.read_text(".env")?
+        let v: str = env_value(txt, key)
+        if (!v.is_empty()) {
+            return v
+        }
+    }
+    ""
+}
+
+pub fn load_token() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    load_setting("TELEGRAM_BOT_TOKEN")?
+}
+
+pub fn load_allowed() -> Vec<i64> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    parse_allowed(load_setting("ALLOWED_CHAT_IDS")?)
+}
+
+pub fn load_api_base() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let v: str = load_setting("TELEGRAM_API_BASE")?
+    if (v.is_empty()) {
+        return "https://api.telegram.org"
+    }
+    trim_slash(v)
+}
+
+pub fn load_youtube_client_id() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    load_setting("YOUTUBE_CLIENT_ID")?
+}
+
+pub fn load_youtube_client_secret() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    load_setting("YOUTUBE_CLIENT_SECRET")?
+}
+
+pub fn load_youtube_refresh_token() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    load_setting("YOUTUBE_REFRESH_TOKEN")?
+}
+
+pub fn load_bridge_url() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    load_setting("FEROGRAM_BRIDGE_URL")?
+}

@@ -1,0 +1,105 @@
+namespace ytbot
+
+// YouTube metadata rules and input checks, learned from open-source pipelines
+// (yb, ytstudio-cli, publish-skill, sendreel): hard limits, chapter rules,
+// Shorts rules, thumbnail rules, and form encoding for OAuth calls.
+
+pub const ytbot.TITLE_MAX: u64 = 100
+pub const ytbot.DESC_MAX: u64 = 5000
+pub const ytbot.TAGS_MAX: u64 = 500
+pub const ytbot.HASHTAG_MIN: u64 = 3
+pub const ytbot.HASHTAG_MAX: u64 = 15
+pub const ytbot.SHORTS_MAX_SEC: u64 = 180
+pub const ytbot.THUMB_MAX_BYTES: u64 = 2 * 1024 * 1024
+pub const ytbot.THUMB_WIDTH: u64 = 1280
+pub const ytbot.THUMB_HEIGHT: u64 = 720
+
+pub fn title_ok(t: str) -> bool {
+    t.len() > 0 && t.len() <= TITLE_MAX
+}
+
+pub fn desc_ok(d: str) -> bool {
+    d.len() <= DESC_MAX
+}
+
+pub fn tags_ok(t: str) -> bool {
+    t.len() <= TAGS_MAX
+}
+
+pub fn hashtag_count(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while (i < s.len()) {
+        if (s.byte(i) == '#') {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+pub fn hashtags_ok(s: str) -> bool {
+    let n: u64 = hashtag_count(s)
+    n >= HASHTAG_MIN && n <= HASHTAG_MAX
+}
+
+// YouTube chapters: at least 3 markers, first exactly 0, ascending, each at
+// least 10 s apart, and the last chapter at least 10 s long when duration known.
+pub fn chapters_ok(ts: Vec<u64>, duration_sec: u64) -> bool {
+    if (ts.len() < 3) {
+        return false
+    }
+    if (ts.get_cloned(0) ?? 1u64) != 0u64 {
+        return false
+    }
+    let i: u64 = 1
+    while (i < ts.len()) {
+        let prev: u64 = ts.get_cloned(i - 1) ?? 0u64
+        let cur: u64 = ts.get_cloned(i) ?? 0u64
+        if (cur <= prev) {
+            return false
+        }
+        if (cur - prev < 10u64) {
+            return false
+        }
+        i += 1
+    }
+    if (duration_sec > 0) {
+        let last: u64 = ts.get_cloned(ts.len() - 1) ?? 0u64
+        if (duration_sec < last || duration_sec - last < 10u64) {
+            return false
+        }
+    }
+    true
+}
+
+// Shorts: vertical or square, at most 3 minutes (2026 rule).
+pub fn shorts_ok(width: u64, height: u64, duration_sec: u64) -> bool {
+    height >= width && duration_sec > 0 && duration_sec <= SHORTS_MAX_SEC
+}
+
+pub fn thumb_ok(width: u64, height: u64, bytes: u64) -> bool {
+    width == THUMB_WIDTH && height == THUMB_HEIGHT && bytes > 0 && bytes <= THUMB_MAX_BYTES
+}
+
+// Percent-encodes a value for application/x-www-form-urlencoded tokens.
+pub fn form_encode(s: str) -> str {
+    let out: str = ""
+    let hex: str = "0123456789ABCDEF"
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b: u8 = s.byte(i)
+        let unreserved: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+        if (unreserved) {
+            out.push(s[i..i + 1])
+        } else {
+            let hi: u64 = (b / 16u8).to_u64()
+            let lo: u64 = (b % 16u8).to_u64()
+            out.push("%")
+            out.push(hex[hi..hi + 1])
+            out.push(hex[lo..lo + 1])
+        }
+        i += 1
+    }
+    out
+}

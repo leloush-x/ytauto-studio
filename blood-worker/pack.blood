@@ -1,0 +1,113 @@
+namespace ytbot
+
+// Builds the YouTube upload pack: titles, description, tags, hashtags, chapters
+// and checklist. Rules follow YouTube limits: title <= 100 chars, description
+// <= 5000 chars, tags <= 500 chars total, 3-5 hashtags, chapters start 0:00.
+
+@derive(std.Json)
+pub struct PackMeta {
+    pub stem: str,
+    pub title: str,
+    pub description: str,
+    pub tags: Vec<str>,
+    pub category_id: str = "24",
+    pub privacy: str = "private",
+    pub self_declared_made_for_kids: bool = false,
+    pub contains_synthetic_media: bool = false,
+    pub publish_at: str = "",
+    pub thumb: str = "",
+    pub video: str = "",
+}
+
+pub fn fit_title(topic: str) -> str {
+    let t: str = "$topic - Explained Simply!"
+    if (title_ok(t)) {
+        return t
+    }
+    let cut: u64 = t.floor_char_boundary(TITLE_MAX)
+    t[0..cut].clone()
+}
+
+pub fn title_options(topic: str) -> Vec<str> {
+    let opts: Vec<str> = [
+        fit_title(topic),
+        fit_title("$topic: The Fact Everyone Gets Wrong"),
+        fit_title("$topic | Fun Facts, Tech and Anime Explained"),
+        fit_title("The Truth About $topic"),
+        fit_title("$topic in 60 Seconds"),
+    ]
+    opts
+}
+
+pub fn description_for(topic: str, notes: str) -> str {
+    let notes_line: str = if (notes.is_empty()) { "Watch to the end for the key takeaway." } else { notes.clone() }
+    """
+A quick explanation of $topic: what it is, why it matters, and the one detail most people miss.
+
+$notes_line
+
+If you enjoyed this, subscribe for more fun facts, tech, and anime explainers.
+
+#Shorts #Anime #Tech #FunFacts
+"""
+}
+
+pub fn tags_list(topic: str) -> Vec<str> {
+    [topic.clone(), "anime facts".clone(), "tech facts".clone(), "fun facts".clone(), "explained simply".clone(), "anime explained".clone(), "tech explained".clone()]
+}
+
+pub fn tags_line(topic: str) -> str {
+    "$topic, anime facts, tech facts, fun facts, explained simply, anime explained, tech explained\n"
+}
+
+pub fn meta_for(stem: str, video: str, thumb: str, topic: str, notes: str) -> PackMeta {
+    PackMeta {
+        stem: stem.clone(),
+        title: fit_title(topic),
+        description: description_for(topic, notes),
+        tags: tags_list(topic),
+        thumb: thumb.clone(),
+        video: video.clone(),
+    }
+}
+
+pub fn build_pack(meta: PackMeta, topic: str) -> str {
+    let thumb_line: str = if (meta.thumb.is_empty()) { "(none yet - agent: suggest/check 1280x720)" } else { meta.thumb.clone() }
+    let opts: Vec<str> = title_options(topic)
+    let t1: str = opts.get_cloned(0) ?? ""
+    let t2: str = opts.get_cloned(1) ?? ""
+    let t3: str = opts.get_cloned(2) ?? ""
+    let t4: str = opts.get_cloned(3) ?? ""
+    let t5: str = opts.get_cloned(4) ?? ""
+    """
+# Upload pack - ${meta.video}
+Topic: $topic
+
+## Title options (pick 1, each <= 100 chars)
+1. $t1 (${t1.len()} chars)
+2. $t2 (${t2.len()} chars)
+3. $t3 (${t3.len()} chars)
+4. $t4 (${t4.len()} chars)
+5. $t5 (${t5.len()} chars)
+
+## Description (copy-paste)
+${meta.description}
+
+## Tags (comma separated, <= 500 chars total)
+${std.text.join(meta.tags, ", ")}
+
+## Pinned comment
+What should we explain next? Tell us in the replies!
+
+## Upload checklist
+- Privacy: upload PRIVATE first, review in YouTube Studio, then schedule or publish
+- Audience: not made for kids (unless the content is for children)
+- Synthetic/AI content: tick the altered or synthetic content disclosure if applicable
+- Thumbnail: $thumb_line (1280x720, under 2 MB)
+- Chapters: first at 0:00, at least 3 markers, each at least 10 s apart
+- Shorts: vertical/square, up to 3 minutes, add #Shorts once, link the long video
+- Long: add end screen + info cards
+- Sources: credit any links from the key points
+- Duplicate check: do not upload the same file twice (see upload_state.json)
+"""
+}

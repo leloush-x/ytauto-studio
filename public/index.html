@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>YTAuto Studio</title>
+<meta name="theme-color" content="#0b0d10">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <img class="logo" src="/icon.svg" alt="">
+    <div class="brand">YTAuto <small>Cutie Explaines · studio</small></div>
+    <span id="autoChip" class="chip off">AUTO OFF</span>
+    <button id="installBtn" class="btn sm ghost hidden" type="button">Install</button>
+  </header>
+
+  <!-- HOME -->
+  <section class="view" id="view-home">
+    <div class="panel hero">
+      <div class="row" style="justify-content:space-between">
+        <h2 style="margin:0">Just landed</h2>
+        <span class="mono muted" id="quotaTop">quota —</span>
+      </div>
+      <div class="hero-list">
+        <div class="hero-item" style="border-color:var(--gold)"><div class="t">Drop a video block</div><div class="d">Chunked upload, then the Blood worker writes your title, description and tags.</div></div>
+        <div class="hero-item" style="border-color:var(--blue)"><div class="t">Research trends</div><div class="d">Most-popular by region + search suggestions feed the prompts.</div></div>
+        <div class="hero-item" style="border-color:var(--grass)"><div class="t">Review the pack</div><div class="d">Pick a title variant, set a thumbnail, choose visibility.</div></div>
+        <div class="hero-item" style="border-color:var(--red)"><div class="t">Publish or schedule</div><div class="d">Blood uploads resumably; 1600 quota units per upload, daily cap enforced.</div></div>
+      </div>
+      <img class="flame" src="/flame.svg" alt="">
+    </div>
+
+    <div class="panel">
+      <h2>Upload</h2>
+      <p class="muted small">Original file, full quality. MP4/MOV/WebM. Metadata &amp; thumbnails are analyzed in your browser — no ffmpeg needed.</p>
+      <div class="drop" id="drop" tabindex="0" role="button" aria-label="Upload a video">
+        <div class="big">⛏ Tap to choose a video</div>
+        <div class="muted small">or drag &amp; drop it here</div>
+      </div>
+      <input type="file" id="file" accept="video/*" hidden>
+      <div class="progress hidden" id="progWrap"><i id="prog"></i></div>
+      <div class="small muted" id="uploadMsg"></div>
+      <label for="topic">Topic hint (optional)</label>
+      <input type="text" id="topic" maxlength="200" placeholder="e.g. Ronaldo vs Messi — the real difference">
+      <label for="notes">Notes for the AI (optional)</label>
+      <textarea id="notes" maxlength="1500" placeholder="Key points, audience, tone…"></textarea>
+    </div>
+
+    <div class="panel">
+      <h2>Google Photos</h2>
+      <p class="muted small">Import a video you picked via the Google Photos Picker API (needs Photos Picker scope).</p>
+      <div class="row">
+        <a class="btn sm ghost" href="/api/oauth/start?scope=all">Connect Google</a>
+        <button class="btn sm" id="photosPick" type="button">Pick from Google Photos</button>
+      </div>
+      <div id="photosStatus" class="small muted" style="margin-top:8px"></div>
+      <div id="photosList"></div>
+    </div>
+
+    <div id="jobs"></div>
+  </section>
+
+  <!-- RESEARCH -->
+  <section class="view hidden" id="view-research">
+    <div class="panel">
+      <h1>Research</h1>
+      <p class="muted">Pulls YouTube most-popular for a region and search autocomplete, then clusters the words. Costs 1 quota unit.</p>
+      <div class="row">
+        <div class="grow"><label for="region">Region</label>
+          <select id="region"><option>US</option><option>GB</option><option>IN</option><option>CA</option><option>AU</option><option>NG</option><option>RO</option><option>DE</option><option>FR</option><option>BR</option><option>JP</option><option>KR</option></select>
+        </div>
+        <div class="grow"><label for="rq">Seed query (optional)</label><input type="text" id="rq" placeholder="minecraft shorts"></div>
+      </div>
+      <button class="btn block" id="researchBtn" type="button" style="margin-top:12px">⚡ Research</button>
+    </div>
+    <div id="researchOut"></div>
+  </section>
+
+  <!-- AUTO / OPS -->
+  <section class="view hidden" id="view-auto">
+    <div class="panel">
+      <h1>Auto mode</h1>
+      <p class="muted">The Bun server ticks asynchronously; Blood handles generation and upload. State machine: ingested → analyzed → researched → generated → thumbnailed → scheduled → published (or review).</p>
+      <div class="switch">
+        <div><div class="lbl">Auto mode</div><div class="desc">Research, generate packs, and publish (if enabled) automatically.</div></div>
+        <div class="toggle" id="tglAuto" role="switch" tabindex="0" aria-label="Auto mode"></div>
+      </div>
+      <div class="switch">
+        <div><div class="lbl" style="color:var(--red)">Kill switch</div><div class="desc">Stops auto mode and holds all jobs.</div></div>
+        <div class="toggle danger" id="tglKill" role="switch" tabindex="0" aria-label="Kill switch"></div>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <div class="grow"><label for="cap">Daily upload cap (1–6)</label><input type="number" id="cap" min="1" max="6"></div>
+        <div class="grow"><label for="threshold">Confidence threshold (0–100)</label><input type="number" id="threshold" min="0" max="100"></div>
+        <div class="grow"><label for="region2">Default region</label>
+          <select id="region2"><option>US</option><option>GB</option><option>IN</option><option>CA</option><option>AU</option><option>NG</option><option>RO</option><option>DE</option><option>FR</option><option>BR</option><option>JP</option><option>KR</option></select>
+        </div>
+      </div>
+      <label for="blocked">Blocked words (comma or newline; below threshold or blocked → review)</label>
+      <textarea id="blocked" maxlength="1000" placeholder="scam, giveaway, clickbait"></textarea>
+      <button class="btn gold block" id="saveSettings" type="button" style="margin-top:12px">Save settings</button>
+      <p class="small muted" id="settingsNote" style="margin-top:10px"></p>
+    </div>
+
+    <div class="panel">
+      <h2>Feedback loop · Analytics</h2>
+      <p class="small muted">YouTube Analytics API (views, watch time, average retention, likes). Works with the connected YouTube token; reconnect Google if access is missing. CTR/impressions are not exposed by this API.</p>
+      <div class="row">
+        <button class="btn sm" id="analyticsBtn" type="button">Sync analytics (28d)</button>
+        <a class="btn sm ghost" href="/api/oauth/start?scope=all">Connect Google scopes</a>
+      </div>
+      <div id="analyticsOut" style="margin-top:10px"></div>
+    </div>
+
+    <div class="panel">
+      <h2>Quota ledger</h2>
+      <div class="progress"><i id="quotaBar"></i></div>
+      <p class="mono" id="quotaText" style="margin-top:8px"></p>
+      <p class="small muted">10,000 units/day default. Upload = 1600 units; playlist add = 50; research = 1. 1600 × 6 = 9600, so the cap defaults to 5 for headroom.</p>
+    </div>
+    <div class="panel">
+      <h2>Activity log</h2>
+      <div class="logs" id="logs"></div>
+    </div>
+  </section>
+</div>
+
+<nav class="hotbar" aria-label="Main navigation">
+  <div class="hotbar-inner">
+    <button class="nav-btn active" data-tab="home" type="button"><span class="ic">🏠</span>Home</button>
+    <button class="nav-btn" data-tab="research" type="button"><span class="ic">🔎</span>Research</button>
+    <button class="nav-btn" data-tab="auto" type="button"><span class="ic">⚙️</span>Auto</button>
+  </div>
+</nav>
+
+<div id="toast" class="hidden"></div>
+<div id="login" class="hidden">
+  <div class="panel">
+    <h2>Locked block</h2>
+    <p class="muted small">This studio has a password set in the server env.</p>
+    <label for="pw">Password</label>
+    <input type="password" id="pw" autocomplete="current-password">
+    <button class="btn block" id="loginBtn" type="button" style="margin-top:12px">Enter</button>
+  </div>
+</div>
+<script src="/app.js" defer></script>
+</body>
+</html>

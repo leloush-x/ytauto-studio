@@ -1,0 +1,354 @@
+namespace ytbot
+
+// YTAuto Blood worker. Invoked by the Bun web process with a JSON input file:
+//   ytauto-worker generate <input.json>
+//   ytauto-worker upload <input.json>
+// Prints one JSON object to stdout and exits 0 on success, 1 on handled failure.
+// Capabilities: free AI providers (Groq/OpenRouter/NVIDIA/Cerebras), YouTube OAuth + resumable upload.
+
+@derive(std.Json)
+pub struct GenInput {
+    pub topic: str = "",
+    pub notes: str = "",
+    pub is_short: bool = false,
+    pub research: Vec<str> = [],
+    pub transcript: str = "",
+    // Optional forced provider/key (used by Bun's parallel key-pool racer).
+    pub provider: str = "",
+    pub api_key: str = "",
+    pub api_url: str = "",
+    pub api_model: str = "",
+}
+
+@derive(std.Json)
+pub struct PackOut {
+    pub titles: Vec<str>,
+    pub description: str,
+    pub tags: Vec<str>,
+    pub confidence: u64 = 55,
+    pub provider: str = "local",
+    pub model: str = "template",
+}
+
+@derive(std.Json)
+pub struct ChatMessage {
+    pub role: str,
+    pub content: str,
+}
+
+@derive(std.Json)
+pub struct ChatReq {
+    pub model: str,
+    pub messages: Vec<ChatMessage>,
+    pub temperature: f64 = 0.7,
+    pub max_tokens: u64 = 1200,
+}
+
+@derive(std.Json)
+pub struct ChatChoice {
+    pub message: ChatMessage,
+}
+
+@derive(std.Json)
+pub struct ChatResp {
+    pub choices: Vec<ChatChoice>,
+}
+
+@derive(std.Json)
+pub struct GenOut {
+    pub ok: bool = true,
+    pub title: str = "",
+    pub description: str = "",
+    pub tags: Vec<str> = [],
+    pub variants: Vec<str> = [],
+    pub confidence: u64 = 0,
+    pub provider: str = "",
+    pub model: str = "",
+    pub error: str = "",
+    pub video_id: str = "",
+    pub thumb_ok: bool = false,
+    pub playlist_ok: bool = false,
+    pub caption_ok: bool = false,
+}
+
+@derive(std.Json)
+pub struct UpInput {
+    pub stem: str = "",
+    pub video: str = "",
+    pub thumb: str = "",
+    pub title: str = "",
+    pub description: str = "",
+    pub tags: Vec<str> = [],
+    pub category_id: str = "22",
+    pub privacy: str = "private",
+    pub publish_at: str = "",
+    pub self_declared_made_for_kids: bool = false,
+    pub contains_synthetic_media: bool = false,
+    pub playlist_id: str = "",
+    pub refresh_token: str = "",
+    pub captions: str = "",
+    pub caption_lang: str = "en",
+}
+
+@derive(std.Json)
+pub struct HealthOut {
+    pub ok: bool = true,
+    pub providers: Vec<str> = [],
+    pub youtube: bool = false,
+}
+
+priv fn first_key(raw: str) -> str {
+    for part in raw.split(",") {
+        let k: str = part.trim()
+        if (!k.is_empty()) {
+            return k.clone()
+        }
+    }
+    ""
+}
+
+priv fn try_provider(url: str, model: str, key: str, prompt: str) -> PackOut needs { http.Client } fails { http.ClientError, std.Malformed, std.json.Bad } {
+    let req0 = http.ClientRequest.post(url).with_json(ChatReq {
+        model: model.clone(),
+        messages: [ChatMessage { role: "user", content: prompt.clone() }],
+        temperature: 0.75,
+        max_tokens: 1200,
+    }).with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 60_000, idle_ms: 60_000, total_ms: 90_000 })
+    let req1 = set_header(req0, "Authorization", "Bearer $key")?
+    if (url.contains("openrouter.ai")) {
+        let req2 = set_header(req1, "HTTP-Referer", "https://ytauto.local")?
+        let req3 = set_header(req2, "X-Title", "YTAuto")?
+        let _ = req3
+        let resp = http.Client.execute(req3)?.filter_status_ok()?
+        parse_chat(resp)?
+    } else {
+        let resp = http.Client.execute(req1)?.filter_status_ok()?
+        parse_chat(resp)?
+    }
+}
+
+priv fn parse_chat(resp: http.ClientResponse) -> PackOut fails { http.ClientError, std.Malformed, std.json.Bad } {
+    let cr: ChatResp = resp.json<ChatResp>()?
+    let content: str = cr.choices[0].message.content.clone()
+    let pack: PackOut = std.json.decode<PackOut>(content)?
+    if (pack.titles.is_empty()) {
+        fail std.Malformed { at: 0 }
+    }
+    let clean: PackOut = PackOut {
+        titles: pack.titles,
+        description: pack.description,
+        tags: pack.tags,
+        confidence: if (pack.confidence > 100u64) { 100u64 } else { pack.confidence },
+        provider: pack.provider,
+        model: pack.model,
+    }
+    clean
+}
+
+priv fn call_one(url: str, model: str, key: str, prompt: str) -> Option<PackOut> needs { http.Client } {
+    let pack: PackOut = try {
+        try_provider(url, model, key, prompt)?
+    } catch {
+        _ => return .None,
+    }
+    .Some(pack)
+}
+
+priv fn local_pack(topic: str, notes: str) -> GenOut {
+    let opts: Vec<str> = title_options(topic.clone())
+    GenOut {
+        ok: true,
+        title: opts[0].clone(),
+        description: description_for(topic.clone(), notes),
+        tags: tags_list(topic.clone()),
+        variants: opts,
+        confidence: 55,
+        provider: "local",
+        model: "template",
+        error: "",
+    }
+}
+
+priv fn generate(inp: GenInput) -> GenOut needs { http.Client, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let topic: str = if (inp.topic.is_empty()) { "Untitled video" } else { inp.topic.clone() }
+    let fmt: str = if (inp.is_short) { "vertical Short (under 3 minutes)" } else { "long-form video" }
+    let research_text: Vec<str> = inp.research
+    let rtxt: str = ""
+    for r in research_text {
+        rtxt.push(r.clone())
+        rtxt.push(" | ")
+    }
+    let tr: str = if (inp.transcript.is_empty()) { "none" } else { inp.transcript.clone() }
+    let prompt: str = "You are a YouTube packaging editor. Return ONLY a JSON object (no markdown, no code fences) with keys: titles (array of 5 strings, each under 90 chars, honest and click-worthy), description (string, under 3000 chars, with 2-3 hashtags), tags (array of up to 12 strings), confidence (integer 0-100). Video format: $fmt. Topic: $topic. Notes: ${inp.notes}. Transcript excerpt (may be empty): $tr. Trending reference titles (never copy verbatim): $rtxt"
+
+    if (inp.provider == "local") {
+        return local_pack(topic.clone(), inp.notes.clone())
+    }
+    if (!inp.provider.is_empty()) {
+        match call_one(inp.api_url.clone(), inp.api_model.clone(), inp.api_key.clone(), prompt.clone()) {
+            .Some(pack) => {
+                let title: str = if (pack.titles.len() > 0u64) { pack.titles[0].clone() } else { topic.clone() }
+                return GenOut {
+                    ok: true,
+                    title: title,
+                    description: pack.description,
+                    tags: pack.tags,
+                    variants: pack.titles,
+                    confidence: pack.confidence,
+                    provider: inp.provider.clone(),
+                    model: inp.api_model.clone(),
+                }
+            }
+            .None => {
+                return GenOut { ok: false, error: "provider failed" }
+            }
+        }
+    }
+
+    let keys_groq: str = first_key(load_setting("GROQ_API_KEYS")?)
+    let keys_or: str = first_key(load_setting("OPENROUTER_API_KEYS")?)
+    let keys_nv: str = first_key(load_setting("NVIDIA_API_KEYS")?)
+    let keys_cb: str = first_key(load_setting("CEREBRAS_API_KEYS")?)
+    let keys_gm: str = first_key(load_setting("GEMINI_API_KEYS")?)
+    let m_groq: str = load_setting("GROQ_MODEL")?
+    let m_or: str = load_setting("OPENROUTER_MODEL")?
+    let m_nv: str = load_setting("NVIDIA_MODEL")?
+    let m_cb: str = load_setting("CEREBRAS_MODEL")?
+    let m_gm: str = load_setting("GEMINI_MODEL")?
+    let model_groq: str = if (m_groq.is_empty()) { "openai/gpt-oss-120b" } else { m_groq }
+    let model_or: str = if (m_or.is_empty()) { "z-ai/glm-5.3:free" } else { m_or }
+    let model_nv: str = if (m_nv.is_empty()) { "nvidia/nemotron-3-ultra-550b-a55b" } else { m_nv }
+    let model_cb: str = if (m_cb.is_empty()) { "gpt-oss-120b" } else { m_cb }
+    let model_gm: str = if (m_gm.is_empty()) { "gemini-3.5-flash-lite" } else { m_gm }
+
+    let tries: Vec<(str, str, str, str)> = [
+        ("groq", "https://api.groq.com/openai/v1/chat/completions", model_groq, keys_groq),
+        ("gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", model_gm, keys_gm),
+        ("nvidia", "https://integrate.api.nvidia.com/v1/chat/completions", model_nv, keys_nv),
+        ("openrouter", "https://openrouter.ai/api/v1/chat/completions", model_or, keys_or),
+        ("cerebras", "https://api.cerebras.ai/v1/chat/completions", model_cb, keys_cb),
+    ]
+    for t in tries {
+        if (t.3.is_empty()) { continue }
+        match call_one(t.1.clone(), t.2.clone(), t.3.clone(), prompt.clone()) {
+            .Some(pack) => {
+                let idx: u64 = 0u64
+                let title: str = if (pack.titles.len() > 0u64) { pack.titles[0].clone() } else { topic.clone() }
+                return GenOut {
+                    ok: true,
+                    title: title,
+                    description: pack.description,
+                    tags: pack.tags,
+                    variants: pack.titles,
+                    confidence: pack.confidence,
+                    provider: t.0.clone(),
+                    model: t.2.clone(),
+                }
+            }
+            .None => {}
+        }
+    }
+    // Deterministic fallback so the dashboard keeps working with no free provider available.
+    local_pack(topic.clone(), inp.notes.clone())
+}
+
+priv fn add_to_playlist(token: str, playlist_id: str, video_id: str) -> bool needs { http.Client } {
+    let body: str = "{\"snippet\":{\"playlistId\":\"$playlist_id\",\"resourceId\":{\"kind\":\"youtube#video\",\"videoId\":\"$video_id\"}}}"
+    let req0 = http.ClientRequest.post("https://www.googleapis.com/youtube/v3/playlistItems?part=snippet").with_text_body(body).with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, idle_ms: 30_000, total_ms: 60_000 })
+    let ok: bool = try {
+        let req1 = set_header(req0, "Content-Type", "application/json")?
+        let req2 = set_header(req1, "Authorization", "Bearer $token")?
+        let resp = http.Client.execute(req2)?.filter_status_ok()?
+        let _ = resp
+        true
+    } catch { _ => false }
+    ok
+}
+
+priv fn upload_caption(token: str, video_id: str, lang: str, srt: str) -> bool needs { http.Client } {
+    let b: str = "ytauto_boundary_7f3a"
+    let meta_json: str = "{\"snippet\":{\"videoId\":\"$video_id\",\"language\":\"$lang\",\"name\":\"$lang\"}}"
+    let body: str = "--$b\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n$meta_json\r\n--$b\r\nContent-Type: application/octet-stream\r\n\r\n$srt\r\n--$b--\r\n"
+    let req0 = http.ClientRequest.post("https://www.googleapis.com/upload/youtube/v3/captions?uploadType=multipart&part=snippet").with_text_body(body).with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, idle_ms: 30_000, total_ms: 120_000 })
+    let ok: bool = try {
+        let req1 = set_header(req0, "Content-Type", "multipart/related; boundary=$b")?
+        let req2 = set_header(req1, "Authorization", "Bearer $token")?
+        let resp = http.Client.execute(req2)?.filter_status_ok()?
+        let _ = resp
+        true
+    } catch { _ => false }
+    ok
+}
+
+priv fn upload_job(inp: UpInput) -> GenOut needs { http.Client, std.sys.Env, std.sys.Fs } fails { http.ClientError, std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("output/${inp.stem}")?
+    let cid: str = load_youtube_client_id()?
+    let csec: str = load_youtube_client_secret()?
+    let rtok: str = if (inp.refresh_token.is_empty()) { load_youtube_refresh_token()? } else { inp.refresh_token.clone() }
+    let token: str = google_access_token(cid, csec, rtok)?
+    let meta: PackMeta = PackMeta {
+        stem: inp.stem.clone(),
+        title: inp.title.clone(),
+        description: inp.description.clone(),
+        tags: inp.tags.clone(),
+        category_id: if (inp.category_id.is_empty()) { "22".clone() } else { inp.category_id.clone() },
+        privacy: if (inp.privacy.is_empty()) { "private".clone() } else { inp.privacy.clone() },
+        self_declared_made_for_kids: inp.self_declared_made_for_kids,
+        contains_synthetic_media: inp.contains_synthetic_media,
+        publish_at: inp.publish_at.clone(),
+        thumb: inp.thumb.clone(),
+        video: inp.video.clone(),
+    }
+    let id: str = upload_video(token.clone(), meta)?
+    let thumb_ok: bool = false
+    if (!inp.thumb.is_empty()) {
+        match (try { upload_thumbnail(token.clone(), id.clone(), inp.thumb.clone(), inp.stem.clone())? } catch { _ => false }) {
+            x => { thumb_ok = x }
+        }
+    }
+    let playlist_ok: bool = false
+    if (!inp.playlist_id.is_empty()) {
+        playlist_ok = add_to_playlist(token.clone(), inp.playlist_id.clone(), id.clone())
+    }
+    let caption_ok: bool = false
+    if (!inp.captions.is_empty()) {
+        caption_ok = upload_caption(token.clone(), id.clone(), inp.caption_lang.clone(), inp.captions.clone())
+    }
+    GenOut { ok: true, video_id: id, thumb_ok: thumb_ok, playlist_ok: playlist_ok, caption_ok: caption_ok, title: inp.title.clone() }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let args: Vec<str> = std.os.args()
+        if (args.len() < 1u64) {
+            std.sys.Stdio.eprintln("usage: ytauto-worker generate|upload|health <input.json>")
+            return 2u8
+        }
+        let cmd: str = args[0].clone()
+        if (cmd == "health") {
+            std.sys.Stdio.write_out(std.json.encode<HealthOut>(HealthOut {
+                ok: true,
+                providers: ["groq", "gemini", "nvidia", "openrouter", "cerebras"],
+                youtube: true,
+            }))?
+            return 0u8
+        }
+        if (args.len() < 2u64) {
+            std.sys.Stdio.eprintln("missing input JSON path")
+            return 2u8
+        }
+        let raw: str = std.sys.Fs.read_text(args[1].clone())?
+        let out: GenOut = if (cmd == "generate") {
+            let inp: GenInput = std.json.decode<GenInput>(raw)?
+            try { generate(inp)? } catch { _ => GenOut { ok: false, error: "generate failed" } }
+        } else if (cmd == "upload") {
+            let inp: UpInput = std.json.decode<UpInput>(raw)?
+            try { upload_job(inp)? } catch { _ => GenOut { ok: false, error: "upload failed" } }
+        } else {
+            GenOut { ok: false, error: "unknown command" }
+        }
+        std.sys.Stdio.write_out(std.json.encode<GenOut>(out))?
+        if (out.ok) { return 0u8 }
+        return 1u8
+    }
+}

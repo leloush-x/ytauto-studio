@@ -1,0 +1,27 @@
+namespace ytbot
+
+// Persistent per-pack state (output/<stem>/upload_state.json) so drafts, approvals
+// and uploads are tracked and the same video is not uploaded twice by accident.
+
+@derive(std.Json)
+pub struct UploadState {
+    pub stem: str,
+    pub status: str = "draft",
+    pub video_id: str = "",
+    pub url: str = "",
+    pub updated_ns: u64 = 0,
+}
+
+pub fn state_path(stem: str) -> str {
+    "output/$stem/upload_state.json"
+}
+
+pub fn write_upload_state(stem: str, st: UploadState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("output/$stem")?
+    std.sys.write_text(state_path(stem), std.json.encode<UploadState>(st))?
+}
+
+pub fn read_upload_state(stem: str) -> UploadState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let txt: str = std.sys.Fs.read_text(state_path(stem))?
+    std.json.decode<UploadState>(txt)?
+}

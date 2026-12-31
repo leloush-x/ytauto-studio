@@ -1,0 +1,498 @@
+/* YTAuto PWA frontend — async fetch, no build step. */
+const $ = (s, r = document) => r.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmtDur = (s) => { s = Math.round(Number(s) || 0); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+const fmtSize = (b) => (b > 1e6 ? (b / 1e6).toFixed(1) + " MB" : Math.round(b / 1e3) + " KB");
+let S = { jobs: [], settings: {}, quota: {}, logs: [], analytics: null };
+let deferredInstall = null;
+
+function toast(msg, ms = 3200) {
+  const t = $("#toast"); t.textContent = msg; t.classList.remove("hidden");
+  clearTimeout(t._t); t._t = setTimeout(() => t.classList.add("hidden"), ms);
+}
+async function api(path, opts = {}) {
+  const r = await fetch(path, opts);
+  if (r.status === 401) { $("#login").classList.remove("hidden"); throw new Error("Login required"); }
+  const ct = r.headers.get("content-type") || "";
+  const data = ct.includes("json") ? await r.json() : await r.text();
+  if (!r.ok) throw new Error(data?.error || `HTTP ${r.status}`);
+  return data;
+}
+const jpost = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+
+async function refresh() {
+  S = await api("/api/state");
+  renderHeader(); renderJobs(); renderSettings(); renderLogs(); renderAnalytics(S.analytics);
+  const rsel = $("#region");
+  if (rsel && !rsel.dataset.touched && S.settings.region) rsel.value = S.settings.region;
+}
+function renderHeader() {
+  const s = S.settings, q = S.quota;
+  const chip = $("#autoChip");
+  chip.textContent = s.kill ? "KILLED" : s.auto ? "AUTO ON" : "AUTO OFF";
+  chip.className = "chip " + (s.kill ? "red" : s.auto ? "on" : "off");
+  $("#quotaTop").textContent = `${q.used}/${q.limit} units`;
+}
+
+/* ---------- jobs ---------- */
+function renderJobs() {
+  const box = $("#jobs");
+  if (!S.jobs.length) { box.innerHTML = `<div class="panel"><h3>No videos yet</h3><p class="muted small">Upload a video or share one from your Gallery to create your first block.</p></div>`; return; }
+  box.innerHTML = S.jobs.map(jobCard).join("");
+  for (const el of box.querySelectorAll("[data-act]")) el.addEventListener("click", onJobAction);
+  for (const el of box.querySelectorAll(".variant")) el.addEventListener("click", () => {
+    const card = el.closest(".job"); $("input[name=title]", card).value = el.dataset.t; toast("Title variant picked — press Save pack");
+  });
+}
+function jobCard(j) {
+  const status = j.status || "ingested";
+  const dur = j.duration ? fmtDur(j.duration) : "—";
+  const res = j.width && j.height ? `${j.width}×${j.height}` : "—";
+  const variants = (j.variants || []).map((t) => `<button type="button" class="variant" data-t="${esc(t)}">${esc(t)}</button>`).join("");
+  return `<article class="job" data-id="${j.id}" data-media="${esc(j.media_url)}">
+    <div class="job-head">
+      <div class="job-title"><div class="name">${esc(j.title || j.filename)}</div>
+        <div class="sub">#${j.id} · ${esc(j.filename)}</div></div>
+      <span class="badge ${esc(status)}">${esc(status)}</span>
+    </div>
+    <div class="job-body">
+      <div class="meta-line">
+        <span class="pill ${j.is_short ? "short" : "long"}">${j.is_short ? "SHORT" : "LONG"}</span>
+        <span class="pill">${dur}</span><span class="pill">${res}</span><span class="pill">${fmtSize(j.size || 0)}</span>
+        ${j.provider ? `<span class="pill">${esc(j.provider)}/${esc(j.model)} · ${j.confidence}%</span>` : ""}
+        ${j.video_id ? `<span class="pill" style="color:var(--grass-hi)">↗ ${esc(j.video_id)}</span>` : ""}
+        ${j.quota_units ? `<span class="pill">${j.quota_units} units</span>` : ""}
+        ${j.playlist_id ? `<span class="pill">playlist ${esc(j.playlist_id)}</span>` : ""}
+        ${j.has_captions ? `<span class="pill">CC captions</span>` : ""}
+      </div>
+      ${j.error ? `<div class="error-box">${esc(j.error)}</div>` : ""}
+      ${j.publish_at ? `<div class="small muted">Scheduled for ${esc(j.publish_at)} · ${esc(j.visibility || "private")}</div>` : ""}
+      ${j.thumb_url ? `<img class="thumb-preview" src="${j.thumb_url}" alt="Thumbnail for ${esc(j.filename)}">` : ""}
+      <details ${j.thumb_url ? "" : "open"}>
+        <summary>Preview video</summary>
+        <video class="job-video" controls preload="metadata" src="${j.media_url}"></video>
+      </details>
+      <details>
+        <summary>Edit pack</summary>
+        <label>Title (${(j.title || "").length}/100)</label>
+        <input type="text" name="title" maxlength="100" value="${esc(j.title || "")}">
+        <label>Description</label>
+        <textarea name="description" maxlength="5000">${esc(j.description || "")}</textarea>
+        <label>Tags (comma separated)</label>
+        <input type="text" name="tags" value="${esc((j.tags || []).join(", "))}">
+        <label>Topic (replaces transcript context on regenerate)</label>
+        <input type="text" name="topic" maxlength="200" value="${esc(j.topic || "")}">
+        ${variants ? `<label>Title variants from AI</label><div class="variants">${variants}</div>` : ""}
+        <div class="row" style="margin-top:10px">
+          <button class="btn sm ghost" data-act="save" type="button">Save pack</button>
+          <label class="btn sm ghost" style="display:inline-flex;margin:0">Upload thumb<input type="file" accept="image/jpeg,image/png" hidden data-act="thumbfile"></label>
+          <button class="btn sm ghost" data-act="capture" type="button">Capture thumb</button>
+          <button class="btn sm ghost" data-act="capture-title" type="button">Capture + title</button>
+        </div>
+      </details>
+      <details>
+        <summary>Transcript &amp; playlist</summary>
+        <label>Transcript (feeds the AI prompt; paste manually or transcribe ≤24 MB with Groq Whisper)</label>
+        <textarea name="transcript" maxlength="20000">${esc(j.transcript || "")}</textarea>
+        <div class="row" style="margin-top:8px">
+          <button class="btn sm ghost" data-act="save-transcript" type="button">Save transcript</button>
+          <button class="btn sm ghost" data-act="transcribe" type="button">Transcribe (Whisper)</button>
+        </div>
+        <label>YouTube playlist ID (optional; adds 50 quota units)</label>
+        <input type="text" name="playlist_id" maxlength="40" value="${esc(j.playlist_id || "")}">
+        <label>Captions file (.srt / .vtt; adds 400 quota units; Whisper transcribe auto-builds SRT)</label>
+        <label class="btn sm ghost" style="display:inline-flex;margin:0">Upload captions<input type="file" accept=".srt,.vtt,text/plain" hidden data-act="captionsfile"></label>
+        <span class="small muted" style="margin-left:8px">${j.has_captions ? "captions ready ✓" : "no captions yet"}</span>
+      </details>
+      <div class="row">
+        <button class="btn sm" data-act="generate" type="button">${j.title ? "Regenerate pack" : "Generate pack"}</button>
+        <button class="btn sm ghost" data-act="research" type="button">Research</button>
+        <button class="btn sm ghost" data-act="save" type="button">Save</button>
+        <button class="btn sm red" data-act="delete" type="button">Delete</button>
+      </div>
+      <details>
+        <summary>Publish to YouTube</summary>
+        <div class="row">
+          <div class="grow"><label>Visibility</label>
+            <select name="visibility">${["private", "unlisted", "public"].map((v) => `<option value="${v}" ${(j.visibility || "private") === v ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+          <div class="grow"><label>Publish at (optional, YouTube schedules as private)</label><input type="datetime-local" name="publish_at" value="${esc(j.publish_at ? j.publish_at.slice(0, 16) : "")}"></div>
+        </div>
+        <div class="row" style="margin-top:10px">
+          <button class="btn gold" data-act="schedule" type="button" ${j.video_id ? "disabled" : ""}>Save schedule</button>
+          <button class="btn" data-act="publish" type="button" ${j.video_id ? "disabled" : ""}>${j.video_id ? "Uploaded" : "Publish now"}</button>
+        </div>
+        <p class="small muted" style="margin-top:8px">Uploads cost 1600 quota units (+50 for playlist). Unaudited Google Cloud projects are forced private by YouTube. Never upload content you don't own.</p>
+      </details>
+    </div>
+  </article>`;
+}
+
+async function onJobAction(ev) {
+  const el = ev.target.closest("[data-act]"); if (!el) return;
+  const act = el.dataset.act;
+  if (act === "thumbfile" || act === "captionsfile") return;
+  const card = el.closest(".job"); const id = Number(card.dataset.id);
+  const val = (name) => $(`[name=${name}]`, card)?.value ?? "";
+  try {
+    if (act === "save") {
+      const tags = val("tags").split(",").map((s) => s.trim()).filter(Boolean);
+      await api(`/api/jobs/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: val("title"), description: val("description"), topic: val("topic"), tags, playlist_id: val("playlist_id") }) });
+      toast("Pack saved"); await refresh();
+    } else if (act === "generate") {
+      el.disabled = true; el.textContent = "Racing providers…"; toast("Blood worker is racing free AI providers…", 6000);
+      const fresh = !!card.querySelector("input[name=title]")?.value;
+      const job = await jpost(`/api/jobs/${id}/generate`, { topic: val("topic"), fresh });
+      if (job.status === "review") toast(job.error || "Needs review — below threshold or blocked word", 5000);
+      else toast(`Pack ready via ${job.provider}/${job.model}`, 4000);
+      await refresh();
+    } else if (act === "research") {
+      toast("Researching trends…");
+      const r = await api(`/api/research?region=${$("#region").value}&q=${encodeURIComponent(val("topic"))}`);
+      toast(`Top trend: ${r.titles?.[0] || "none"}`, 4500);
+      await refresh();
+    } else if (act === "delete") {
+      if (!confirm(`Delete job #${id} and its local media?`)) return;
+      await api(`/api/jobs/${id}`, { method: "DELETE" }); toast("Deleted"); await refresh();
+    } else if (act === "schedule") {
+      let pa = val("publish_at");
+      if (pa) pa = new Date(pa).toISOString().replace(/\.\d{3}Z$/, "Z");
+      const job = await jpost(`/api/jobs/${id}/schedule`, { publish_at: pa, visibility: val("visibility"), playlist_id: val("playlist_id") });
+      toast(job.publish_at ? "Schedule saved" : "Visibility saved"); await refresh();
+    } else if (act === "publish") {
+      const cost = 1600 + (val("playlist_id") ? 50 : 0) + (card.querySelector("[data-act=captionsfile]")?.closest("details")?.textContent.includes("captions ready") ? 400 : 0);
+      if (!confirm(`Upload this video to YouTube now? This spends ${cost} quota units.`)) return;
+      el.disabled = true; el.textContent = "Uploading…"; toast("Blood is uploading to YouTube… keep this tab open", 8000);
+      const job = await jpost(`/api/jobs/${id}/publish`, { playlist_id: val("playlist_id") });
+      toast("Uploaded: " + (job.video_id || "ok"), 5000); await refresh();
+    } else if (act === "capture" || act === "capture-title") {
+      const src = card.dataset.media;
+      if (!src) return toast("Media missing for this job");
+      const label = el.textContent; el.disabled = true; el.textContent = "Capturing…";
+      try {
+        await captureAndUpload(id, src, act === "capture-title" ? (val("title") || val("topic")) : "");
+        toast(act === "capture-title" ? "Thumbnail captured with title overlay" : "Thumbnail captured");
+      } finally { el.disabled = false; el.textContent = label; }
+      await refresh();
+    } else if (act === "save-transcript") {
+      await jpost(`/api/jobs/${id}/transcribe`, { transcript: val("transcript") });
+      toast("Transcript saved"); await refresh();
+    } else if (act === "transcribe") {
+      el.disabled = true; el.textContent = "Transcribing…"; toast("Transcribing with Groq Whisper…", 6000);
+      try { await jpost(`/api/jobs/${id}/transcribe`, {}); toast("Transcribed"); }
+      finally { el.disabled = false; el.textContent = "Transcribe (Whisper)"; }
+      await refresh();
+    }
+  } catch (e) { toast(e.message || String(e), 5000); await refresh().catch(() => {}); }
+}
+document.addEventListener("change", async (ev) => {
+  const el = ev.target; const f = el.files?.[0];
+  if (el.dataset.act === "thumbfile") {
+    const card = el.closest(".job"); const id = Number(card.dataset.id);
+    if (!f) return;
+    if (f.size > 2 * 1024 * 1024) return toast("Thumbnail must be ≤ 2 MB", 4000);
+    try {
+      await api(`/api/jobs/${id}/thumbnail`, { method: "POST", headers: { "Content-Type": f.type || "image/jpeg" }, body: f });
+      toast("Thumbnail uploaded"); await refresh();
+    } catch (e) { toast(e.message, 4500); }
+  } else if (el.dataset.act === "captionsfile") {
+    const card = el.closest(".job"); const id = Number(card.dataset.id);
+    if (!f) return;
+    try {
+      const text = await f.text();
+      await jpost(`/api/jobs/${id}/captions`, { captions: text, lang: "en" });
+      toast("Captions saved"); await refresh();
+    } catch (e) { toast(e.message, 4500); }
+  }
+});
+
+/* ---------- browser media analysis, perceptual hash, thumbnails ---------- */
+function loadVideoMeta(url) {
+  return new Promise((resolve, reject) => {
+    const v = document.createElement("video"); v.preload = "metadata"; v.muted = true; v.playsInline = true;
+    v.onloadedmetadata = () => resolve({ duration: v.duration || 0, width: v.videoWidth || 0, height: v.videoHeight || 0, video: v });
+    v.onerror = () => reject(new Error("Browser could not read video metadata"));
+    v.src = url;
+  });
+}
+const seekTo = (v, t) => new Promise((res, rej) => {
+  const done = () => { v.removeEventListener("seeked", done); v.removeEventListener("error", bad); res(); };
+  const bad = () => { v.removeEventListener("seeked", done); v.removeEventListener("error", bad); rej(new Error("seek failed")); };
+  v.addEventListener("seeked", done); v.addEventListener("error", bad);
+  v.currentTime = Math.max(0, t);
+});
+async function analyzeJob(id, url) {
+  try {
+    const m = await loadVideoMeta(url);
+    await jpost(`/api/jobs/${id}/analyze`, { duration: m.duration, width: m.width, height: m.height });
+  } catch (e) { console.warn("analyze failed", e); }
+}
+async function computePhash(url) {
+  try {
+    const m = await loadVideoMeta(url);
+    await seekTo(m.video, Math.min(0.5, (m.duration || 1) * 0.1));
+    const c = document.createElement("canvas"); c.width = 16; c.height = 16;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(m.video, 0, 0, 16, 16);
+    const d = ctx.getImageData(0, 0, 16, 16).data;
+    const gray = [];
+    for (let i = 0; i < 256; i++) gray.push(0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2]);
+    const avg = gray.reduce((a, b) => a + b, 0) / 256;
+    let hex = "";
+    for (let i = 0; i < 256; i += 4) {
+      let nib = 0;
+      for (let j = 0; j < 4; j++) nib = (nib << 1) | (gray[i + j] > avg ? 1 : 0);
+      hex += nib.toString(16);
+    }
+    return hex;
+  } catch { return ""; }
+}
+function frameScore(ctx, w, h) {
+  const d = ctx.getImageData(0, 0, w, h).data;
+  const sw = Math.min(w, 64), sh = Math.min(h, 36);
+  let sum = 0, sum2 = 0, edges = 0, sat = 0, n = 0, prev = -1;
+  for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
+    const px = Math.floor(x * w / sw), py = Math.floor(y * h / sh), i = (py * w + px) * 4;
+    const r = d[i], g = d[i + 1], b = d[i + 2];
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    sum += lum; sum2 += lum * lum; n++;
+    if (prev >= 0) edges += Math.abs(lum - prev);
+    prev = lum;
+    sat += Math.max(r, g, b) - Math.min(r, g, b);
+  }
+  const mean = sum / n, contrast = sum2 / n - mean * mean;
+  return edges / n + Math.sqrt(Math.max(0, contrast)) * 0.6 + (sat / n) * 0.15;
+}
+async function captureAndUpload(id, url, overlayText = "") {
+  const m = await loadVideoMeta(url);
+  const v = m.video;
+  const W = 1280;
+  const scale = W / (v.videoWidth || W);
+  const H = Math.round((v.videoHeight || 720) * scale);
+  const canvas = document.createElement("canvas"); canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const dur = v.duration || 1;
+  let bestT = Math.min(0.5, dur * 0.1), bestScore = -1;
+  for (const frac of [0.1, 0.25, 0.45, 0.7]) {
+    const t = Math.min(Math.max(0.05, dur * frac), Math.max(0.05, dur - 0.1));
+    await seekTo(v, t);
+    ctx.drawImage(v, 0, 0, W, H);
+    const sc = frameScore(ctx, W, H);
+    if (sc > bestScore) { bestScore = sc; bestT = t; }
+  }
+  await seekTo(v, bestT);
+  ctx.drawImage(v, 0, 0, W, H);
+  if (overlayText.trim()) {
+    const text = overlayText.trim();
+    let size = Math.round(H * 0.085);
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    const font = (s) => `700 ${s}px "Pixelify Sans", "Arial Black", sans-serif`;
+    const wrap = (t, s) => {
+      ctx.font = font(s);
+      const words = t.split(/\s+/), lines = []; let line = "";
+      for (const w of words) {
+        const test = line ? line + " " + w : w;
+        if (ctx.measureText(test).width > W * 0.86 && line) { lines.push(line); line = w; } else line = test;
+      }
+      if (line) lines.push(line);
+      return lines.slice(0, 3);
+    };
+    let lines = wrap(text, size);
+    while (size > 26 && (lines.length > 2 || lines.some((l) => ctx.measureText(l).width > W * 0.88))) { size -= 4; lines = wrap(text, size); }
+    const lh = size * 1.12, boxH = lh * lines.length + size * 0.5;
+    ctx.fillStyle = "rgba(0,0,0,0.55)"; ctx.fillRect(0, H - boxH, W, boxH);
+    ctx.font = font(size); ctx.lineJoin = "round"; ctx.lineWidth = Math.max(6, size * 0.14);
+    ctx.strokeStyle = "#000"; ctx.fillStyle = "#fff";
+    lines.forEach((l, i) => { const y = H - boxH + size * 0.35 + lh * (i + 0.5); ctx.strokeText(l, W / 2, y); ctx.fillText(l, W / 2, y); });
+  }
+  const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.86));
+  if (!blob) throw new Error("Could not encode thumbnail");
+  if (blob.size > 2 * 1024 * 1024) throw new Error("Captured thumbnail over 2 MB");
+  await api(`/api/jobs/${id}/thumbnail`, { method: "POST", headers: { "Content-Type": "image/jpeg" }, body: blob });
+}
+
+async function uploadFile(file, topic, notes) {
+  if (!file) return;
+  const prog = $("#prog"), wrap = $("#progWrap"), msg = $("#uploadMsg");
+  wrap.classList.remove("hidden"); prog.style.width = "0%"; msg.textContent = "Uploading " + file.name + "…";
+  const init = await jpost("/api/upload/init", { name: file.name, size: file.size, mime: file.type || "video/mp4" });
+  for (let off = 0; off < file.size; off += init.chunk_size) {
+    const end = Math.min(file.size, off + init.chunk_size);
+    const r = await fetch(`/api/upload/${init.id}?offset=${off}`, { method: "PUT", body: file.slice(off, end) });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "chunk failed");
+    prog.style.width = Math.round((end / file.size) * 100) + "%";
+  }
+  msg.textContent = "Analyzing in browser…";
+  let meta = { duration: 0, width: 0, height: 0 }, phash = "";
+  const objUrl = URL.createObjectURL(file);
+  try { meta = await loadVideoMeta(objUrl); } catch {}
+  try { phash = await computePhash(objUrl); } catch {}
+  const r = await fetch(`/api/upload/${init.id}/finish`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ topic, notes, duration: meta.duration, width: meta.width, height: meta.height, phash }) });
+  const job = await r.json().catch(() => ({}));
+  if (!r.ok) { URL.revokeObjectURL(objUrl); throw new Error(job.error || "upload finish failed"); }
+  msg.textContent = "Analyzed: " + (job.is_short ? "Short" : "Long-form") + " · " + fmtDur(meta.duration) + " · " + meta.width + "×" + meta.height;
+  toast("Uploaded as job #" + job.id);
+  try { await captureAndUpload(job.id, job.media_url); msg.textContent += " · thumbnail picked"; } catch (e) { console.warn(e); }
+  URL.revokeObjectURL(objUrl);
+  $("#file").value = ""; await refresh();
+}
+
+function setupUpload() {
+  const drop = $("#drop"), input = $("#file");
+  const pick = () => input.click();
+  drop.addEventListener("click", pick); drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); } });
+  drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); const f = e.dataTransfer.files?.[0]; if (f) doUpload(f); });
+  input.addEventListener("change", () => { const f = input.files?.[0]; if (f) doUpload(f); });
+  async function doUpload(f) {
+    try { await uploadFile(f, $("#topic").value, $("#notes").value); }
+    catch (e) { $("#uploadMsg").textContent = "Upload failed: " + e.message; toast(e.message, 5000); }
+    finally { $("#progWrap").classList.add("hidden"); }
+  }
+}
+
+/* ---------- Google Photos Picker ---------- */
+async function runPhotosPicker() {
+  const btn = $("#photosPick"), status = $("#photosStatus"), list = $("#photosList");
+  list.innerHTML = ""; btn.disabled = true; status.textContent = "Creating picker session…";
+  try {
+    const s = await jpost("/api/photos/session", {});
+    status.textContent = "Select media in the Google Photos tab, then wait here…";
+    window.open(s.pickerUri, "_blank", "noopener");
+    const interval = Math.max(2000, Math.min(10000, Number(s.pollingConfig?.pollInterval?.seconds || 2) * 1000));
+    const deadline = Date.now() + 10 * 60 * 1000;
+    let items = [];
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, interval));
+      const st = await api(`/api/photos/session/${encodeURIComponent(s.id)}`);
+      if (st.mediaItemsSet) { items = st.items || []; break; }
+    }
+    if (!items.length) { status.textContent = "No items picked (or timed out)."; btn.disabled = false; return; }
+    status.textContent = `${items.length} item(s) picked. Import video items:`;
+    list.innerHTML = items.map((it) => `<div class="res-item"><span class="rank">${String(it.mime || "").startsWith("video/") ? "▶" : "🖼"}</span>
+      <div class="grow"><div>${esc(it.filename || it.id)}</div><div class="small muted">${esc(it.mime)} · ${it.width || "?"}×${it.height || "?"}</div></div>
+      ${String(it.mime || "").startsWith("video/") ? `<button class="btn sm" data-import="${esc(it.id)}" type="button">Import</button>` : ""}</div>`).join("");
+    for (const b of list.querySelectorAll("[data-import]")) b.addEventListener("click", async () => {
+      b.disabled = true; b.textContent = "Importing…";
+      try {
+        const job = await jpost("/api/photos/import", { session_id: s.id, item_id: b.dataset.import, topic: $("#topic").value, notes: $("#notes").value });
+        await analyzeJob(job.id, job.media_url);
+        try { await captureAndUpload(job.id, job.media_url); } catch {}
+        toast(`Imported as job #${job.id}`);
+        await refresh();
+        b.textContent = "Imported ✓";
+      } catch (e) { toast(e.message, 5000); b.disabled = false; b.textContent = "Import"; }
+    });
+  } catch (e) {
+    status.innerHTML = `${esc(e.message)} — <a href="/api/oauth/start?scope=all">connect Google Photos scope</a>`;
+  } finally { btn.disabled = false; }
+}
+
+/* ---------- research / analytics / settings / tabs ---------- */
+async function doResearch() {
+  const btn = $("#researchBtn"); btn.disabled = true; btn.textContent = "Researching…";
+  try {
+    const region = $("#region").value;
+    const r = await api(`/api/research?region=${region}&q=${encodeURIComponent($("#rq").value)}&remember=1`);
+    $("#researchOut").innerHTML = `
+      <div class="panel"><h2>Trending in ${esc(r.region)}</h2>
+        ${(r.popular || []).map((p, i) => `<div class="res-item"><span class="rank">${String(i + 1).padStart(2, "0")}</span><div><div>${esc(p.title)}</div><div class="small muted">${esc(p.channel)} · ${Number(p.views).toLocaleString()} views</div></div></div>`).join("")}
+      </div>
+      <div class="panel"><h2>Keyword clusters</h2><div class="tags">${(r.clusters || []).map((c) => `<span class="tag">${esc(c.word)} ×${c.count}</span>`).join("") || '<span class="muted small">None</span>'}</div>
+        ${r.suggestions?.length ? `<h3 style="margin-top:14px">Search suggestions</h3><div class="tags">${r.suggestions.map((s) => `<span class="tag">${esc(s)}</span>`).join("")}</div>` : ""}
+      </div>`;
+    await refresh();
+  } catch (e) { toast(e.message, 4500); }
+  finally { btn.disabled = false; btn.textContent = "⚡ Research"; }
+}
+function renderAnalytics(a) {
+  const box = $("#analyticsOut"); if (!box) return;
+  if (!a?.ok) { if (a?.error) box.innerHTML = `<div class="error-box">${esc(a.error)}</div>`; return; }
+  const rows = a.rows || [];
+  box.innerHTML = rows.length ? `<div style="overflow:auto"><table class="table"><thead><tr><th>Video</th><th>Views</th><th>Watch min</th><th>Avg view</th><th>Retention</th><th>Likes</th></tr></thead><tbody>
+    ${rows.map((r) => `<tr><td><a href="https://youtu.be/${esc(r.video)}" target="_blank" rel="noopener">${esc(r.video)}</a></td><td>${Number(r.views || 0).toLocaleString()}</td><td>${Number(r.estimatedMinutesWatched || 0).toLocaleString()}</td><td>${fmtDur(r.averageViewDuration)}</td><td>${Number(r.averageViewPercentage || 0).toFixed(1)}%</td><td>${Number(r.likes || 0).toLocaleString()}</td></tr>`).join("")}
+  </tbody></table></div><p class="small muted" style="margin-top:6px">Updated ${new Date(a.ts * 1000).toLocaleString()} · retention feeds title/thumbnail decisions.</p>`
+    : `<p class="small muted">No analytics rows yet.</p>`;
+}
+async function syncAnalytics() {
+  const btn = $("#analyticsBtn"), box = $("#analyticsOut");
+  btn.disabled = true; btn.textContent = "Syncing…"; box.innerHTML = "";
+  try {
+    const a = await api("/api/analytics");
+    S.analytics = a; renderAnalytics(a); toast("Analytics updated");
+  } catch (e) {
+    box.innerHTML = `<div class="error-box">${esc(e.message)} — <a href="/api/oauth/start?scope=all">reconnect Google with analytics scope</a></div>`;
+  } finally { btn.disabled = false; btn.textContent = "Sync analytics (28d)"; }
+}
+function renderSettings() {
+  const s = S.settings;
+  $("#tglAuto").classList.toggle("on", !!s.auto);
+  $("#tglKill").classList.toggle("on", !!s.kill);
+  $("#cap").value = s.daily_cap; $("#threshold").value = s.threshold;
+  $("#blocked").value = s.blocked_words || "";
+  if (s.region) $("#region2").value = s.region;
+  $("#quotaText").textContent = `${S.quota.used} / ${S.quota.limit} units today · ${S.quota.uploads_today}/${s.daily_cap} uploads`;
+  $("#quotaBar").style.width = Math.min(100, Math.round((S.quota.used / S.quota.limit) * 100)) + "%";
+  const providers = (s.ai_providers || []).join(", ") || "none";
+  $("#settingsNote").textContent = `Worker: ${s.worker_ready ? "ready" : "missing"} · YouTube OAuth: ${s.has_youtube ? "yes" : "no"} · AI pool: ${providers} (${s.ai_keys || 0} keys, raced in parallel) · ffmpeg: ${s.ffmpeg ? "yes" : "no (browser mode)"} · auto-publish: ${s.auto_publish ? "ON" : "off (manual review)"} · synthetic flag: ${s.synthetic_flag ? "ON" : "off"} · analytics: ${s.has_analytics_scope ? "ready" : "reconnect"} · photos scope: ${s.has_photos_scope ? "yes" : "no"}`;
+}
+function renderLogs() {
+  $("#logs").innerHTML = (S.logs || []).map((l) => `${new Date(l.ts * 1000).toLocaleTimeString()} [${esc(l.level)}] ${l.job_id ? "#" + l.job_id + " " : ""}${esc(l.msg)}`).join("<br>") || "No activity yet.";
+}
+async function saveSettings(patch) {
+  try { S = await jpost("/api/settings", patch); renderHeader(); renderSettings(); renderLogs(); renderJobs(); }
+  catch (e) { toast(e.message, 4500); }
+}
+function setupNav() {
+  for (const b of document.querySelectorAll(".nav-btn")) b.addEventListener("click", () => {
+    for (const x of document.querySelectorAll(".nav-btn")) x.classList.toggle("active", x === b);
+    for (const v of document.querySelectorAll(".view")) v.classList.toggle("hidden", v.id !== "view-" + b.dataset.tab);
+    window.scrollTo({ top: 0, behavior: "instant" });
+  });
+}
+function setupSettings() {
+  for (const [id, key] of [["#tglAuto", "auto"], ["#tglKill", "kill"]]) {
+    const el = $(id);
+    const flip = () => saveSettings({ [key]: !el.classList.contains("on") });
+    el.addEventListener("click", flip);
+    el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); flip(); } });
+  }
+  $("#saveSettings").addEventListener("click", () => saveSettings({
+    daily_cap: Number($("#cap").value), threshold: Number($("#threshold").value),
+    blocked_words: $("#blocked").value, region: $("#region2").value,
+  }).then(() => toast("Settings saved")));
+  $("#region").addEventListener("change", () => { $("#region").dataset.touched = "1"; });
+}
+function setupInstall() {
+  window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); deferredInstall = e; $("#installBtn").classList.remove("hidden"); });
+  $("#installBtn").addEventListener("click", async () => { if (!deferredInstall) return; deferredInstall.prompt(); await deferredInstall.userChoice; deferredInstall = null; $("#installBtn").classList.add("hidden"); });
+  const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent) && !window.MSStream;
+  if (isIOS && !navigator.standalone) {
+    $("#installBtn").textContent = "Share → Add to Home Screen"; $("#installBtn").classList.remove("hidden");
+    $("#installBtn").addEventListener("click", () => toast("Tap Share then Add to Home Screen", 5000));
+  }
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+}
+async function handleDeepLinks() {
+  const u = new URL(location.href); const jobId = Number(u.searchParams.get("job"));
+  if (u.searchParams.get("share") === "failed") toast("Share upload failed — open the app and upload directly", 5000);
+  if (u.searchParams.get("oauth") === "ok") toast("Google connected", 4000);
+  if (jobId) {
+    try {
+      const job = await api(`/api/jobs/${jobId}`);
+      if (!job.duration || !job.width) { await analyzeJob(jobId, job.media_url); try { await captureAndUpload(jobId, job.media_url); } catch {} await refresh(); }
+      const card = document.querySelector(`.job[data-id="${jobId}"]`); card?.scrollIntoView({ behavior: "smooth", block: "start" });
+    } catch {}
+    history.replaceState({}, "", "/");
+  } else if (u.searchParams.has("oauth")) history.replaceState({}, "", "/");
+}
+$("#loginBtn").addEventListener("click", async () => {
+  try { await jpost("/api/login", { password: $("#pw").value }); $("#login").classList.add("hidden"); await refresh(); }
+  catch (e) { toast(e.message, 3500); }
+});
+$("#researchBtn").addEventListener("click", doResearch);
+$("#analyticsBtn").addEventListener("click", syncAnalytics);
+$("#photosPick").addEventListener("click", runPhotosPicker);
+
+setupNav(); setupUpload(); setupSettings(); setupInstall();
+refresh().then(handleDeepLinks).catch((e) => { if (e.message !== "Login required") toast(e.message, 5000); });

@@ -1,0 +1,237 @@
+namespace ytbot
+
+// YouTube Data API v3 uploader: OAuth2 refresh-token flow, resumable video upload,
+// custom thumbnail. Uploads are always PRIVATE (publish/schedule in YouTube Studio
+// after review). Quota note: videos.insert costs ~1600 units, ~6 uploads/day on
+// the default 10k daily budget.
+
+@derive(std.Json)
+pub struct TokenResp {
+    pub access_token: str
+}
+
+@derive(std.Json)
+pub struct UploadedVideo {
+    pub id: str
+}
+
+@derive(std.Json)
+pub struct VideoSnippet {
+    pub title: str,
+    pub description: str,
+    pub tags: Vec<str>,
+    pub categoryId: str
+}
+
+@derive(std.Json)
+pub struct VideoStatus {
+    pub privacyStatus: str,
+    pub selfDeclaredMadeForKids: bool,
+    pub containsSyntheticMedia: bool
+}
+
+@derive(std.Json)
+pub struct SnippetOut {
+    pub title: str,
+    pub description: str,
+    pub tags: Vec<str>,
+    pub categoryId: str
+}
+
+@derive(std.Json)
+pub struct StatusPlain {
+    pub privacyStatus: str,
+    pub selfDeclaredMadeForKids: bool,
+    pub containsSyntheticMedia: bool
+}
+
+@derive(std.Json)
+pub struct StatusScheduled {
+    pub privacyStatus: str,
+    pub selfDeclaredMadeForKids: bool,
+    pub containsSyntheticMedia: bool,
+    pub publishAt: str
+}
+
+@derive(std.Json)
+pub struct VideoResource {
+    pub snippet: VideoSnippet,
+    pub status: VideoStatus
+}
+
+pub fn set_header(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { std.Malformed } {
+    try {
+        req.with_header(name, value)?
+    } catch {
+        err => {
+            let _ = err
+            fail std.Malformed { at: 0 }
+        }
+    }
+}
+
+
+// YouTube rejects '<' and '>' in titles/descriptions (invalidDescription).
+pub fn sanitize_yt(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b: u8 = s.byte(i)
+        if (b != '<' && b != '>') {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// Execute a YouTube request and save the response body to output/<stem>/upload_error.txt on failure.
+pub fn yt_exec(req: http.ClientRequest, stem: str) -> http.ClientResponse needs { http.Client, std.sys.Fs } fails { http.ClientError, std.sys.IoError, std.Malformed } {
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?.filter_status_ok()?
+    } catch {
+        err => {
+            let detail: str = match err {
+                http.ClientError.Response { status, body, .. } => "HTTP ${status}: ${std.text.from_utf8_lossy(body.view_of())}",
+                http.ClientError.Request { .. } => "network error while contacting YouTube",
+            }
+            std.sys.write_text("output/$stem/upload_error.txt", detail)?
+            fail std.Malformed { at: 0 }
+        }
+    }
+    resp
+}
+
+pub fn google_access_token(client_id: str, client_secret: str, refresh_token: str) -> str needs { http.Client } fails { http.ClientError, std.Malformed } {
+    let body: str = "client_id=${form_encode(client_id)}&client_secret=${form_encode(client_secret)}&refresh_token=${form_encode(refresh_token)}&grant_type=refresh_token"
+    let req0 = http.ClientRequest.post("https://oauth2.googleapis.com/token").with_text_body(body)
+    let req = set_header(req0, "Content-Type", "application/x-www-form-urlencoded")?
+    let resp = http.Client.execute(req)?.filter_status_ok()?
+    let tok: TokenResp = resp.json<TokenResp>()?
+    tok.access_token
+}
+
+// Chunked resumable upload: 8 MiB per PUT (multiple of 256 KiB), final chunk may be smaller.
+// Keeps memory flat for full-quality multi-hundred-MB files.
+pub const UPLOAD_CHUNK_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+
+pub fn upload_chunk_timeout() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 15_000, headers_ms: 120_000, idle_ms: 120_000, total_ms: 600_000 }
+}
+
+pub fn video_mime(path: str) -> str {
+    if (path.ends_with(".mov")) {
+        return "video/quicktime"
+    } else if (path.ends_with(".webm")) {
+        return "video/webm"
+    } else if (path.ends_with(".mkv")) {
+        return "video/x-matroska"
+    } else if (path.ends_with(".avi")) {
+        return "video/x-msvideo"
+    }
+    "video/mp4"
+}
+
+pub fn upload_video(token: str, meta: PackMeta) -> str needs { http.Client, std.sys.Fs } fails { http.ClientError, std.sys.IoError, std.Malformed } {
+    let fd: std.os.Fd = std.sys.Fs.open(meta.video, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size: u64 = std.sys.Fs.size(fd)?
+    if (size == 0u64) {
+        fail std.Malformed { at: 0 }
+    }
+    let mime: str = video_mime(meta.video.clone())
+    let snippet: SnippetOut = SnippetOut { title: sanitize_yt(meta.title.clone()), description: sanitize_yt(meta.description.clone()), tags: meta.tags.clone(), categoryId: meta.category_id.clone() }
+    let snippet_json: str = std.json.encode<SnippetOut>(snippet)
+    let status_json: str = if (meta.publish_at.is_empty()) {
+        std.json.encode<StatusPlain>(StatusPlain { privacyStatus: meta.privacy.clone(), selfDeclaredMadeForKids: meta.self_declared_made_for_kids, containsSyntheticMedia: meta.contains_synthetic_media })
+    } else {
+        std.json.encode<StatusScheduled>(StatusScheduled { privacyStatus: "private".clone(), selfDeclaredMadeForKids: meta.self_declared_made_for_kids, containsSyntheticMedia: meta.contains_synthetic_media, publishAt: meta.publish_at.clone() })
+    }
+    let resource_json: str = "{\"snippet\":${snippet_json},\"status\":${status_json}}"
+    let init0 = http.ClientRequest.post("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status").with_text_body(resource_json)
+    let init0b = set_header(init0, "Content-Type", "application/json")?
+    let init1 = set_header(init0b, "Authorization", "Bearer $token")?
+    let init2 = set_header(init1, "X-Upload-Content-Type", mime)?
+    let init3 = set_header(init2, "X-Upload-Content-Length", "${size}")?
+    let init_resp = yt_exec(init3, meta.stem.clone())?
+    let location: str = init_resp.header("Location") ?? ""
+    if (location.is_empty()) {
+        fail std.Malformed { at: 0 }
+    }
+    let offset: u64 = 0u64
+    let video_id: str = ""
+    while (offset < size) {
+        let remain: u64 = size - offset
+        let n: u64 = if (remain < UPLOAD_CHUNK_BYTES) { remain } else { UPLOAD_CHUNK_BYTES }
+        let data: Vec<u8> = std.sys.Fs.read_exact_at(fd, offset, n)?
+        let last: u64 = offset + n - 1u64
+        let put0 = http.ClientRequest.put(location).with_bytes_body(move data).with_timeout(upload_chunk_timeout())
+        let put1 = set_header(put0, "Authorization", "Bearer $token")?
+        let put2 = set_header(put1, "Content-Range", "bytes ${offset}-${last}/${size}")?
+        let put3 = set_header(put2, "Content-Type", mime.clone())?
+        let put_resp: http.ClientResponse = try {
+            http.Client.execute(put3)?
+        } catch {
+            err => {
+                let _ = dbg(err)
+                std.sys.write_text("output/${meta.stem}/upload_error.txt", "network error during chunk upload at byte ${offset}")?
+                fail std.Malformed { at: 0 }
+            }
+        }
+        if (put_resp.status == 200u16 || put_resp.status == 201u16) {
+            let uploaded: UploadedVideo = put_resp.json<UploadedVideo>()?
+            if (uploaded.id.is_empty()) {
+                fail std.Malformed { at: 0 }
+            }
+            video_id = uploaded.id.clone()
+        } else if (put_resp.status == 308u16) {
+            // Resume Incomplete — keep uploading the next chunk.
+        } else {
+            let body_txt: str = std.text.from_utf8_lossy(put_resp.body.view_of())
+            std.sys.write_text("output/${meta.stem}/upload_error.txt", "HTTP ${put_resp.status}: ${body_txt}")?
+            fail std.Malformed { at: 0 }
+        }
+        offset += n
+    }
+    if (video_id.is_empty()) {
+        fail std.Malformed { at: 0 }
+    }
+    video_id
+}
+
+pub fn upload_thumbnail(token: str, video_id: str, thumb: str, stem: str) -> bool needs { http.Client, std.sys.Fs } fails { http.ClientError, std.sys.IoError, std.Malformed } {
+    if (thumb.is_empty()) {
+        return false
+    }
+    let bytes: Vec<u8> = std.sys.Fs.read(thumb)?
+    if (bytes.len() == 0) {
+        return false
+    }
+    let req0 = http.ClientRequest.post("https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=$video_id").with_bytes_body(bytes)
+    let req1 = set_header(req0, "Authorization", "Bearer $token")?
+    let req2 = set_header(req1, "Content-Type", "image/jpeg")?
+    let resp = yt_exec(req2, stem)?
+    let _ = resp.status
+    true
+}
+
+pub fn upload_pack(stem: str, client_id: str, client_secret: str, refresh_token: str) -> str needs { http.Client, std.sys.Fs } fails { http.ClientError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let st: UploadState = read_upload_state(stem)?
+    if (st.status == "uploaded" || st.status == "published") {
+        fail std.Malformed { at: 0 }
+    }
+    let meta_txt: str = std.sys.Fs.read_text("output/$stem/meta.json")?
+    let meta: PackMeta = std.json.decode<PackMeta>(meta_txt)?
+    let token: str = google_access_token(client_id, client_secret, refresh_token)?
+    let id: str = upload_video(token, meta)?
+    let _ = upload_thumbnail(token, id, meta.thumb.clone(), meta.stem.clone())?
+    let st2: UploadState = UploadState {
+        stem: st.stem.clone(),
+        status: "uploaded".clone(),
+        video_id: id.clone(),
+        url: "https://youtu.be/$id".clone(),
+        updated_ns: std.perf.now_ns(),
+    }
+    write_upload_state(stem, st2)?
+    id
+}
