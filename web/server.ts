@@ -334,18 +334,21 @@ async function notify(text: string) {
 // Persist the OAuth refresh token into Render env so an ephemeral disk wipe does not log the channel out.
 async function persistRefreshToken(token: string) {
   const key = process.env.RENDER_API_KEY || "", sid = process.env.RENDER_SERVICE_ID || "";
-  if (!key || !sid || !token) return;
+  if (!key || !sid || !token) { log("persist skipped: Render env missing", 0, "error"); return; }
   try {
     const h = { Authorization: `Bearer ${key}`, "Content-Type": "application/json" };
-    const cur: any = await (await fetch(`https://api.render.com/v1/services/${sid}/env-vars?limit=100`, { headers: h })).json();
+    const gr = await fetch(`https://api.render.com/v1/services/${sid}/env-vars?limit=100`, { headers: h });
+    const cur: any = await gr.json();
+    if (!gr.ok) { log(`persist env read failed ${gr.status}: ${JSON.stringify(cur).slice(0, 160)}`, 0, "error"); return; }
     const items = (Array.isArray(cur) ? cur : cur.envVars || []).map((x: any) => x.envVar || x).filter((x: any) => x?.key);
-    if (items.some((x: any) => x.key === "YOUTUBE_REFRESH_TOKEN" && x.value === token)) return;
+    if (items.some((x: any) => x.key === "YOUTUBE_REFRESH_TOKEN" && x.value === token)) { log("Refresh token already in Render env"); return; }
     const envs = items.map((x: any) => ({ key: x.key, value: x.value ?? "" }));
     const i = envs.findIndex((e: any) => e.key === "YOUTUBE_REFRESH_TOKEN");
     if (i >= 0) envs[i].value = token; else envs.push({ key: "YOUTUBE_REFRESH_TOKEN", value: token });
     const r = await fetch(`https://api.render.com/v1/services/${sid}/env-vars`, { method: "PUT", headers: h, body: JSON.stringify(envs) });
     if (r.ok) log("Refresh token persisted to Render env");
-  } catch { /* token still works in kv until next deploy */ }
+    else log(`persist env write failed ${r.status}: ${(await r.text()).slice(0, 160)}`, 0, "error");
+  } catch (e: any) { log("persist exception: " + String(e?.message || e).slice(0, 160), 0, "error"); }
 }
 
 let ytToken: { value: string; exp: number; src: string } = { value: "", exp: 0, src: "" };
@@ -567,6 +570,12 @@ async function handle(req: Request): Promise<Response> {
     }).toString();
     return Response.redirect(au.toString(), 302);
   }
+  if (method === "POST" && p === "/api/oauth/sync-token") {
+    const t = kvGet("oauth:refresh_token");
+    if (!t) return fail("no refresh token in kv — reconnect Google first", 400);
+    await persistRefreshToken(t);
+    return json({ ok: true });
+  }
   if (method === "GET" && p === "/api/oauth/callback") {
     const code = url.searchParams.get("code") || "", state = url.searchParams.get("state") || "";
     const err = url.searchParams.get("error");
@@ -583,7 +592,7 @@ async function handle(req: Request): Promise<Response> {
     });
     const j: any = await r.json();
     if (!r.ok) return new Response("Token exchange failed: " + (j.error_description || j.error || r.status), { status: 400 });
-    if (j.refresh_token) { kvSet("oauth:refresh_token", j.refresh_token); persistRefreshToken(j.refresh_token); }
+    if (j.refresh_token) { kvSet("oauth:refresh_token", j.refresh_token); await persistRefreshToken(j.refresh_token); }
     kvSet("oauth:scopes", String(j.scope || (saved.scopes || []).join(" ")));
     kvSet("channel:latest", "");
     ytToken = { value: "", exp: 0, src: "" };
