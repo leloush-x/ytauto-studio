@@ -1,0 +1,8 @@
+.env
+data/
+output/
+node_modules/
+blood-worker/ytauto-worker
+blood-worker/output/
+*.log
+.DS_Store

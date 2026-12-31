@@ -1,0 +1,9 @@
+{
+  "name": "ytauto",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun run web/server.ts",
+    "dev": "bun --watch web/server.ts"
+  }
+}
