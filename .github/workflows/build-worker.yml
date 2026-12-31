@@ -14,7 +14,7 @@ jobs:
       - name: Install clang + Blood
         run: |
           apt-get update -qq
-          apt-get install -y -qq clang lld curl ca-certificates
+          apt-get install -y -qq clang lld curl ca-certificates git
           ver=0.0.23
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v$ver/blood-$ver-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
           mkdir -p "$HOME/.local/blood"
