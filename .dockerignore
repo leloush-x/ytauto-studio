@@ -1,0 +1,12 @@
+.env
+.env.*
+data/
+.git/
+.gitignore
+node_modules/
+output/
+blood-worker/output/
+*.log
+*.db
+*.db-shm
+*.db-wal

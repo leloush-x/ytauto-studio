@@ -3,56 +3,105 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>YTAuto Studio</title>
-<meta name="theme-color" content="#0b0d10">
+<title>Cutie Explaines · Studio</title>
+<meta name="description" content="YouTube automation studio for Cutie Explaines: upload, AI title pack, thumbnails, trend research and scheduled publishing.">
+<meta name="theme-color" content="#f4f0ec" id="themeColor">
+<script>try{var t=localStorage.getItem("ytauto-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light");document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}</script>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="preload" href="/fonts/fredoka-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/nunito-sans-latin.woff2" as="font" type="font/woff2" crossorigin fetchpriority="low">
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
+<svg xmlns="http://www.w3.org/2000/svg" class="sprite" aria-hidden="true">
+  <symbol id="i-home" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M3 11.5 12 3l9 8.5M5.5 10v10h5v-6h3v6h5V10"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2.2"/><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="m15.5 15.5 5 5"/></symbol>
+  <symbol id="i-auto" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M12 3v3m0 12v3M3 12h3m12 0h3M5.6 5.6l2.1 2.1m8.6 8.6 2.1 2.1m0-12.8-2.1 2.1m-8.6 8.6-2.1 2.1"/><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="2.2"/></symbol>
+  <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8Z"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="2.2"/><circle cx="8.5" cy="9.5" r="1.6"/><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="m4 17 5-4.5 3.5 3 3-2.5L20 17"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2.2"/></symbol>
+  <symbol id="i-rocket" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" d="M14 4.5c3-1.2 5.2-1 5.5-.7.3.3.5 2.5-.7 5.5-1.1 2.8-4 5.5-6.3 7l-1.8-1.8-1.8-1.8c1.5-2.3 4.2-5.2 7-6.3M6 13.5 4 15.5c-.8.8-1 3.8-.8 4 .2.2 3.2 0 4-.8l2-2"/><circle cx="15.3" cy="8.7" r="1.4" fill="currentColor"/><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M8.5 17.5c-.8.8-1.5 2.2-1.5 3 1 0 2.4-.7 3.2-1.5"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" d="M8 5.5v13l11-6.5z"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.2" fill="none" stroke="currentColor" stroke-width="2.2"/><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M12 2.5v2.2m0 14.6v2.2M2.5 12h2.2m14.6 0h2.2M5.3 5.3l1.6 1.6m10.2 10.2 1.6 1.6m0-13.4-1.6 1.6M6.9 17.1l-1.6 1.6"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/></symbol>
+</svg>
+<div class="scroll-progress" aria-hidden="true"></div>
 <div class="app">
   <header class="topbar">
-    <img class="logo" src="/icon.svg" alt="">
-    <div class="brand">YTAuto <small>Cutie Explaines · studio</small></div>
+    <img class="logo" id="brandAvatar" src="/icon.svg" alt="" width="40" height="40">
+    <div class="brand"><span id="brandName">Cutie Explaines</span><small id="brandSub">Studio</small></div>
     <span id="autoChip" class="chip off">AUTO OFF</span>
+    <button id="themeBtn" class="theme-btn" type="button" aria-label="Switch to dark mode"><svg class="ico" aria-hidden="true"><use href="#i-moon"/></svg></button>
     <button id="installBtn" class="btn sm ghost hidden" type="button">Install</button>
   </header>
 
   <!-- HOME -->
-  <section class="view" id="view-home">
-    <div class="panel hero">
-      <div class="row" style="justify-content:space-between">
-        <h2 style="margin:0">Just landed</h2>
+  <section class="view" id="view-home" tabindex="-1">
+    <div class="panel hero no-banner" id="hero">
+      <img id="channelBanner" class="hero-bg" alt="" hidden>
+      <div class="hero-glow" aria-hidden="true"></div>
+      <div class="hero-grid">
+        <div class="avatar-wrap">
+          <span class="avatar-ring" aria-hidden="true"></span>
+          <img id="channelAvatar" class="hero-avatar" src="/icon.svg" alt="Channel avatar" width="104" height="104">
+          <span class="spark s1" aria-hidden="true">✦</span><span class="spark s2" aria-hidden="true">✧</span><span class="spark s3" aria-hidden="true">✦</span>
+        </div>
+        <div class="hero-copy">
+          <span class="kicker" id="channelHandle">Your channel · studio</span>
+          <h1 id="channelTitle">Cutie Explaines</h1>
+          <p class="muted hero-desc" id="channelDesc">Where random, unhinged internet topics get broken down — bizarre history, 3 AM overthinking, weird science and deep internet stuff.</p>
+          <div class="row hero-actions">
+            <a class="btn sm" href="#upload"><svg class="ico" aria-hidden="true"><use href="#i-upload"/></svg>Start upload</a>
+            <button class="btn sm ghost" id="goResearch" type="button"><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg>Find trends</button>
+          </div>
+          <div class="hero-stats" id="channelStats" hidden></div>
+        </div>
+      </div>
+      <div class="recent" id="recentStrip" hidden></div>
+      <div class="hero-meta">
         <span class="mono muted" id="quotaTop">quota —</span>
+        <span class="hero-hint" id="channelState">Adopting your channel…</span>
       </div>
-      <div class="hero-list">
-        <div class="hero-item" style="border-color:var(--gold)"><div class="t">Drop a video block</div><div class="d">Chunked upload, then the Blood worker writes your title, description and tags.</div></div>
-        <div class="hero-item" style="border-color:var(--blue)"><div class="t">Research trends</div><div class="d">Most-popular by region + search suggestions feed the prompts.</div></div>
-        <div class="hero-item" style="border-color:var(--grass)"><div class="t">Review the pack</div><div class="d">Pick a title variant, set a thumbnail, choose visibility.</div></div>
-        <div class="hero-item" style="border-color:var(--red)"><div class="t">Publish or schedule</div><div class="d">Blood uploads resumably; 1600 quota units per upload, daily cap enforced.</div></div>
+      <div class="hearth" id="hearth">
+        <canvas id="fireCanvas" width="160" height="32" aria-hidden="true"></canvas>
+        <button id="fireToggle" class="fire-toggle" type="button" aria-label="Pause fire animation">Pause fire</button>
       </div>
-      <img class="flame" src="/flame.svg" alt="">
     </div>
 
-    <div class="panel">
-      <h2>Upload</h2>
-      <p class="muted small">Original file, full quality. MP4/MOV/WebM. Metadata &amp; thumbnails are analyzed in your browser — no ffmpeg needed.</p>
+    <div class="panel steps-panel">
+      <div class="section-head"><h2>How your studio works</h2><span class="pill">4 smooth steps</span></div>
+      <div class="steps">
+        <div class="step-card" style="--c:#c2871a"><span class="step-ico"><svg class="ico" aria-hidden="true"><use href="#i-upload"/></svg></span><div class="t">Drop a video</div><div class="d">Chunked upload, then the Blood worker writes your title, description and tags.</div></div>
+        <div class="step-card" style="--c:#7b5cd6"><span class="step-ico"><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg></span><div class="t">Research trends</div><div class="d">Most-popular by region + search suggestions feed the prompts.</div></div>
+        <div class="step-card" style="--c:#2f9467"><span class="step-ico"><svg class="ico" aria-hidden="true"><use href="#i-eye"/></svg></span><div class="t">Review the pack</div><div class="d">Pick a title variant, set a thumbnail, choose visibility.</div></div>
+        <div class="step-card" style="--c:#b3202b"><span class="step-ico"><svg class="ico" aria-hidden="true"><use href="#i-rocket"/></svg></span><div class="t">Publish or schedule</div><div class="d">Blood uploads resumably; 1600 quota units per upload, daily cap enforced.</div></div>
+      </div>
+    </div>
+
+    <div class="panel" id="upload">
+      <div class="section-head"><h2><svg class="ico" aria-hidden="true"><use href="#i-upload"/></svg>Upload</h2><span class="pill">4 MiB chunks</span></div>
+      <p class="muted small">Got a video ready? Upload the original file — MP4, MOV or WebM. Metadata &amp; thumbnails are analyzed in your browser, no ffmpeg needed. Nothing to upload yet? Research trends first or save ideas below.</p>
       <div class="drop" id="drop" tabindex="0" role="button" aria-label="Upload a video">
-        <div class="big">⛏ Tap to choose a video</div>
+        <div class="drop-icon" aria-hidden="true"><svg class="ico"><use href="#i-upload"/></svg></div>
+        <div class="big">Tap to choose a video</div>
         <div class="muted small">or drag &amp; drop it here</div>
       </div>
       <input type="file" id="file" accept="video/*" hidden>
-      <div class="progress hidden" id="progWrap"><i id="prog"></i></div>
-      <div class="small muted" id="uploadMsg"></div>
-      <label for="topic">Topic hint (optional)</label>
-      <input type="text" id="topic" maxlength="200" placeholder="e.g. Ronaldo vs Messi — the real difference">
-      <label for="notes">Notes for the AI (optional)</label>
-      <textarea id="notes" maxlength="1500" placeholder="Key points, audience, tone…"></textarea>
+      <div class="progress hidden" id="progWrap" role="progressbar" aria-label="Upload progress"><i id="prog"></i></div>
+      <div class="small muted" id="uploadMsg" aria-live="polite"></div>
+      <div class="form-grid">
+        <div><label for="topic">Topic hint (optional)</label>
+          <input type="text" id="topic" maxlength="200" placeholder="e.g. the weirdest internet rabbit hole this week"></div>
+        <div><label for="notes">Notes for the AI (optional)</label>
+          <textarea id="notes" maxlength="1500" placeholder="Key points, audience, tone…"></textarea></div>
+      </div>
     </div>
 
     <div class="panel">
-      <h2>Google Photos</h2>
+      <div class="section-head"><h2><svg class="ico" aria-hidden="true"><use href="#i-image"/></svg>Google Photos</h2><span class="pill">Picker API</span></div>
       <p class="muted small">Import a video you picked via the Google Photos Picker API (needs Photos Picker scope).</p>
       <div class="row">
         <a class="btn sm ghost" href="/api/oauth/start?scope=all">Connect Google</a>
@@ -62,37 +111,38 @@
       <div id="photosList"></div>
     </div>
 
+    <div class="section-title" id="queueTitle"><h2>Your video queue</h2><span class="pill" id="queueCount">0 videos</span></div>
     <div id="jobs"></div>
   </section>
 
   <!-- RESEARCH -->
-  <section class="view hidden" id="view-research">
+  <section class="view hidden" id="view-research" tabindex="-1">
     <div class="panel">
-      <h1>Research</h1>
-      <p class="muted">Pulls YouTube most-popular for a region and search autocomplete, then clusters the words. Costs 1 quota unit.</p>
+      <div class="section-head"><h1>Research</h1><span class="pill">1 quota unit</span></div>
+      <p class="muted">Pulls YouTube most-popular for a region and search autocomplete, then clusters the words. Great for planning ideas even before you have a video.</p>
       <div class="row">
         <div class="grow"><label for="region">Region</label>
           <select id="region"><option>US</option><option>GB</option><option>IN</option><option>CA</option><option>AU</option><option>NG</option><option>RO</option><option>DE</option><option>FR</option><option>BR</option><option>JP</option><option>KR</option></select>
         </div>
-        <div class="grow"><label for="rq">Seed query (optional)</label><input type="text" id="rq" placeholder="minecraft shorts"></div>
+        <div class="grow"><label for="rq">Seed query (optional)</label><input type="text" id="rq" placeholder="weird history explained"></div>
       </div>
-      <button class="btn block" id="researchBtn" type="button" style="margin-top:12px">⚡ Research</button>
+      <button class="btn block" id="researchBtn" type="button" style="margin-top:12px"><svg class="ico" aria-hidden="true"><use href="#i-bolt"/></svg>Research</button>
     </div>
     <div id="researchOut"></div>
   </section>
 
   <!-- AUTO / OPS -->
-  <section class="view hidden" id="view-auto">
+  <section class="view hidden" id="view-auto" tabindex="-1">
     <div class="panel">
       <h1>Auto mode</h1>
       <p class="muted">The Bun server ticks asynchronously; Blood handles generation and upload. State machine: ingested → analyzed → researched → generated → thumbnailed → scheduled → published (or review).</p>
       <div class="switch">
         <div><div class="lbl">Auto mode</div><div class="desc">Research, generate packs, and publish (if enabled) automatically.</div></div>
-        <div class="toggle" id="tglAuto" role="switch" tabindex="0" aria-label="Auto mode"></div>
+        <div class="toggle" id="tglAuto" role="switch" tabindex="0" aria-label="Auto mode" aria-checked="false"></div>
       </div>
       <div class="switch">
         <div><div class="lbl" style="color:var(--red)">Kill switch</div><div class="desc">Stops auto mode and holds all jobs.</div></div>
-        <div class="toggle danger" id="tglKill" role="switch" tabindex="0" aria-label="Kill switch"></div>
+        <div class="toggle danger" id="tglKill" role="switch" tabindex="0" aria-label="Kill switch" aria-checked="false"></div>
       </div>
       <div class="row" style="margin-top:12px">
         <div class="grow"><label for="cap">Daily upload cap (1–6)</label><input type="number" id="cap" min="1" max="6"></div>
@@ -103,12 +153,12 @@
       </div>
       <label for="blocked">Blocked words (comma or newline; below threshold or blocked → review)</label>
       <textarea id="blocked" maxlength="1000" placeholder="scam, giveaway, clickbait"></textarea>
-      <button class="btn gold block" id="saveSettings" type="button" style="margin-top:12px">Save settings</button>
+      <button class="btn amber block" id="saveSettings" type="button" style="margin-top:12px">Save settings</button>
       <p class="small muted" id="settingsNote" style="margin-top:10px"></p>
     </div>
 
     <div class="panel">
-      <h2>Feedback loop · Analytics</h2>
+      <div class="section-head"><h2>Feedback loop · Analytics</h2><span class="pill">28 days</span></div>
       <p class="small muted">YouTube Analytics API (views, watch time, average retention, likes). Works with the connected YouTube token; reconnect Google if access is missing. CTR/impressions are not exposed by this API.</p>
       <div class="row">
         <button class="btn sm" id="analyticsBtn" type="button">Sync analytics (28d)</button>
@@ -118,10 +168,10 @@
     </div>
 
     <div class="panel">
-      <h2>Quota ledger</h2>
+      <div class="section-head"><h2>Quota ledger</h2><span class="mono muted" id="quotaPct">—</span></div>
       <div class="progress"><i id="quotaBar"></i></div>
       <p class="mono" id="quotaText" style="margin-top:8px"></p>
-      <p class="small muted">10,000 units/day default. Upload = 1600 units; playlist add = 50; research = 1. 1600 × 6 = 9600, so the cap defaults to 5 for headroom.</p>
+      <p class="small muted">10,000 units/day default. Upload = 1600 units; playlist add = 50; captions = 400; research = 1. 1600 × 6 = 9600, so the cap defaults to 5 for headroom.</p>
     </div>
     <div class="panel">
       <h2>Activity log</h2>
@@ -132,20 +182,21 @@
 
 <nav class="hotbar" aria-label="Main navigation">
   <div class="hotbar-inner">
-    <button class="nav-btn active" data-tab="home" type="button"><span class="ic">🏠</span>Home</button>
-    <button class="nav-btn" data-tab="research" type="button"><span class="ic">🔎</span>Research</button>
-    <button class="nav-btn" data-tab="auto" type="button"><span class="ic">⚙️</span>Auto</button>
+    <button class="nav-btn active" data-tab="home" type="button" aria-current="page"><svg class="ico" aria-hidden="true"><use href="#i-home"/></svg><span>Home</span></button>
+    <button class="nav-btn" data-tab="research" type="button"><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg><span>Research</span></button>
+    <button class="nav-btn" data-tab="auto" type="button"><svg class="ico" aria-hidden="true"><use href="#i-auto"/></svg><span>Auto</span></button>
   </div>
 </nav>
 
-<div id="toast" class="hidden"></div>
-<div id="login" class="hidden">
-  <div class="panel">
-    <h2>Locked block</h2>
+<div id="toast" class="hidden" role="status" aria-live="polite"></div>
+<div id="login" class="hidden" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
+  <div class="panel login-panel">
+    <div class="login-art" aria-hidden="true"><img src="/icon.svg" alt="" width="64" height="64"></div>
+    <h2 id="loginTitle">Welcome back</h2>
     <p class="muted small">This studio has a password set in the server env.</p>
     <label for="pw">Password</label>
     <input type="password" id="pw" autocomplete="current-password">
-    <button class="btn block" id="loginBtn" type="button" style="margin-top:12px">Enter</button>
+    <button class="btn block" id="loginBtn" type="button" style="margin-top:12px">Enter studio</button>
   </div>
 </div>
 <script src="/app.js" defer></script>

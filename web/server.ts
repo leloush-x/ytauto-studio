@@ -364,6 +364,47 @@ function originOf(req: Request) {
 }
 function redirectUri(req: Request) { return process.env.YTAUTO_OAUTH_REDIRECT || originOf(req) + "/api/oauth/callback"; }
 
+async function fetchChannel(force = false) {
+  const cached = kvGet("channel:latest", "");
+  if (!force && cached) {
+    try { const c = JSON.parse(cached); if (Date.now() / 1000 - c.ts < 21600) return c; } catch {}
+  }
+  const token = await accessToken();
+  const cr = await fetch("https://www.googleapis.com/youtube/v3/channels?part=snippet,brandingSettings,contentDetails,statistics&mine=true", { headers: { Authorization: `Bearer ${token}` } });
+  const cj: any = await cr.json();
+  if (!cr.ok) throw new Error(cj?.error?.message || "YouTube channel fetch failed");
+  const ch = cj.items?.[0];
+  if (!ch) throw new Error("No YouTube channel found for this Google account");
+  const uploads = ch.contentDetails?.relatedPlaylists?.uploads || "";
+  let recent: any[] = [];
+  if (uploads) {
+    try {
+      const pr = await fetch(`https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&playlistId=${encodeURIComponent(uploads)}&maxResults=8`, { headers: { Authorization: `Bearer ${token}` } });
+      const pj: any = await pr.json();
+      recent = (pj.items || []).map((it: any) => ({
+        video_id: it.snippet?.resourceId?.videoId || "",
+        title: it.snippet?.title || "", published: it.snippet?.publishedAt || "",
+        thumb: it.snippet?.thumbnails?.medium?.url || it.snippet?.thumbnails?.default?.url || "",
+      })).filter((v: any) => v.video_id);
+    } catch { /* recent uploads are optional */ }
+  }
+  const sn = ch.snippet || {}, st = ch.statistics || {};
+  const out = {
+    ts: Date.now() / 1000,
+    id: ch.id || "",
+    title: String(sn.title || "").trim(),
+    handle: sn.customUrl ? (String(sn.customUrl).startsWith("@") ? sn.customUrl : "@" + sn.customUrl) : "",
+    description: sn.description || "",
+    avatar: sn.thumbnails?.high?.url || sn.thumbnails?.medium?.url || sn.thumbnails?.default?.url || "",
+    banner: ch.brandingSettings?.image?.bannerExternalUrl || "",
+    keywords: ch.brandingSettings?.channel?.keywords || "",
+    uploads, recent,
+    stats: { videos: Number(st.videoCount || 0), subscribers: Number(st.subscriberCount || 0), views: Number(st.viewCount || 0) },
+  };
+  kvSet("channel:latest", JSON.stringify(out));
+  return out;
+}
+
 async function research(region: string, q: string) {
   region = (region || "US").toUpperCase().slice(0, 2);
   const token = await accessToken();
@@ -511,11 +552,41 @@ async function handle(req: Request): Promise<Response> {
     if (!r.ok) return new Response("Token exchange failed: " + (j.error_description || j.error || r.status), { status: 400 });
     if (j.refresh_token) kvSet("oauth:refresh_token", j.refresh_token);
     kvSet("oauth:scopes", String(j.scope || (saved.scopes || []).join(" ")));
+    kvSet("channel:latest", "");
     ytToken = { value: "", exp: 0, src: "" };
     log("Google OAuth reconnected");
     return new Response(`<!doctype html><meta charset="utf-8"><body style="background:#0b0d10;color:#f1f3f5;font-family:monospace;padding:24px">Google connected. <a style="color:#f2c14e" href="/?oauth=ok">Back to YTAuto</a><script>setTimeout(()=>location.href="/?oauth=ok",800)</script></body>`, { headers: { "Content-Type": "text/html; charset=utf-8" } });
   }
 
+  // ---- Channel identity (drives site branding) ----
+  if (method === "GET" && p === "/api/channel") {
+    try { return json({ ok: true, ...(await fetchChannel(url.searchParams.get("refresh") === "1")) }); }
+    catch (e: any) { return json({ ok: false, error: String(e.message || e) }, 200); }
+  }
+  // Same-origin proxy for channel avatar/banner so the CDN never blocks the UI.
+  if (method === "GET" && p.startsWith("/api/channel/thumb/")) {
+    const id = p.slice("/api/channel/thumb/".length);
+    if (!/^[A-Za-z0-9_-]{6,20}$/.test(id)) return fail("bad id", 400);
+    try {
+      const up = await fetch(`https://i.ytimg.com/vi/${id}/mqdefault.jpg`);
+      if (!up.ok) return fail("upstream", 502);
+      return new Response(up.body, { headers: { "Content-Type": up.headers.get("content-type") || "image/jpeg", "Cache-Control": "private, max-age=3600" } });
+    } catch (e: any) { return fail(String(e.message || e), 502); }
+  }
+  if (method === "GET" && p.startsWith("/api/channel/asset/")) {
+    const kind = p.slice("/api/channel/asset/".length);
+    const cached = kvGet("channel:latest", "");
+    let src = "";
+    try { const c = JSON.parse(cached); src = kind === "avatar" ? c.avatar : kind === "banner" ? c.banner : ""; } catch {}
+    let host = "";
+    try { host = new URL(src).hostname; } catch {}
+    if (!src || !/^(yt3\.ggpht\.com|yt3\.googleusercontent\.com)$/.test(host)) return fail("no image", 404);
+    try {
+      const up = await fetch(src);
+      if (!up.ok) return fail("upstream", 502);
+      return new Response(up.body, { headers: { "Content-Type": up.headers.get("content-type") || "image/jpeg", "Cache-Control": "private, max-age=3600" } });
+    } catch (e: any) { return fail(String(e.message || e), 502); }
+  }
   // ---- Research / Analytics ----
   if (method === "GET" && p === "/api/research") {
     try {
