@@ -399,17 +399,40 @@ async function captureAndUpload(id, url, overlayText = "") {
   await api(`/api/jobs/${id}/thumbnail`, { method: "POST", headers: { "Content-Type": "image/jpeg" }, body: blob });
 }
 
+function uploadChunk(url, blob, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", url);
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / Math.max(1, e.total)); };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) return resolve();
+      let m = "chunk failed"; try { m = JSON.parse(xhr.responseText).error || m; } catch {}
+      reject(new Error(m));
+    };
+    xhr.onerror = () => reject(new Error("Network error during upload — try again"));
+    xhr.ontimeout = () => reject(new Error("Upload timed out — try again"));
+    xhr.send(blob);
+  });
+}
+
 async function uploadFile(file, topic, notes) {
   if (!file) return;
   const prog = $("#prog"), wrap = $("#progWrap"), msg = $("#uploadMsg");
   wrap.classList.remove("hidden"); prog.style.transform = "scaleX(0)"; msg.textContent = "Uploading " + file.name + "…";
+  const paint = (loaded) => {
+    const frac = Math.min(1, loaded / Math.max(1, file.size));
+    prog.style.transform = `scaleX(${frac})`;
+    wrap.setAttribute("aria-valuenow", String(Math.round(frac * 100)));
+    msg.textContent = `Uploading ${file.name} — ${Math.floor(frac * 100)}% (${fmtSize(loaded)} / ${fmtSize(file.size)})`;
+  };
+  paint(0);
   const init = await jpost("/api/upload/init", { name: file.name, size: file.size, mime: file.type || "video/mp4" });
   for (let off = 0; off < file.size; off += init.chunk_size) {
     const end = Math.min(file.size, off + init.chunk_size);
-    const r = await fetch(`/api/upload/${init.id}?offset=${off}`, { method: "PUT", body: file.slice(off, end) });
-    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "chunk failed");
-    prog.style.transform = `scaleX(${Math.min(1, end / Math.max(1, file.size))})`;
+    await uploadChunk(`/api/upload/${init.id}?offset=${off}`, file.slice(off, end), (p) => paint(off + p * (end - off)));
+    paint(end);
   }
+  prog.style.transform = "scaleX(1)";
   msg.textContent = "Analyzing in browser…";
   let meta = { duration: 0, width: 0, height: 0 }, phash = "";
   const objUrl = URL.createObjectURL(file);
@@ -457,21 +480,33 @@ async function runPhotosPicker() {
       if (st.mediaItemsSet) { items = st.items || []; break; }
     }
     if (!items.length) { status.textContent = "No items picked (or timed out)."; btn.disabled = false; return; }
-    status.textContent = `${items.length} item(s) picked. Import video items:`;
+    status.textContent = `${items.length} item(s) picked. Importing videos automatically…`;
     list.innerHTML = items.map((it) => `<div class="res-item"><span class="rank">${String(it.mime || "").startsWith("video/") ? '<svg class="ico" aria-hidden="true"><use href="#i-play"/></svg>' : '<svg class="ico" aria-hidden="true"><use href="#i-image"/></svg>'}</span>
       <div class="grow"><div>${esc(it.filename || it.id)}</div><div class="small muted">${esc(it.mime)} · ${it.width || "?"}×${it.height || "?"}</div></div>
       ${String(it.mime || "").startsWith("video/") ? `<button class="btn sm" data-import="${esc(it.id)}" type="button">Import</button>` : ""}</div>`).join("");
-    for (const b of list.querySelectorAll("[data-import]")) b.addEventListener("click", async () => {
+    const importOne = async (b) => {
+      if (b.dataset.done) return;
       b.disabled = true; b.textContent = "Importing…";
       try {
         const job = await jpost("/api/photos/import", { session_id: s.id, item_id: b.dataset.import, topic: $("#topic").value, notes: $("#notes").value });
+        status.textContent = `Downloaded ${job.filename} — analyzing…`;
         await analyzeJob(job.id, job.media_url);
         try { await captureAndUpload(job.id, job.media_url); } catch {}
         toast(`Imported as job #${job.id}`);
         await refresh();
-        b.textContent = "Imported ✓";
+        b.dataset.done = "1"; b.textContent = "Imported ✓";
       } catch (e) { toast(e.message, 5000); b.disabled = false; b.textContent = "Import"; }
-    });
+    };
+    const btns = [...list.querySelectorAll("[data-import]")];
+    for (const b of btns) b.addEventListener("click", () => importOne(b));
+    if (!btns.length) status.textContent = "No videos picked — pick a video in Google Photos and try again.";
+    else {
+      for (let i = 0; i < btns.length; i++) {
+        status.textContent = `Importing video ${i + 1} of ${btns.length} from Google Photos…`;
+        await importOne(btns[i]);
+      }
+      status.textContent = `Done — ${btns.filter((b) => b.dataset.done).length} video(s) imported.`;
+    }
   } catch (e) {
     status.innerHTML = `${esc(e.message)} — <a href="/api/oauth/start?scope=all">connect Google Photos scope</a>`;
   } finally { btn.disabled = false; }
@@ -715,20 +750,33 @@ async function watchShare() {
   if (q === "empty") { toast("No video came through — try sharing again", 5000); return; }
   if (q === "failed") { toast("Share upload failed — open the app and upload directly", 5000); return; }
   if (q !== "uploading") return;
-  toast("Uploading shared video…", 4000);
-  let lastPct = -1, lastState = "";
-  for (let i = 0; i < 900; i++) {
+  const prog = $("#prog"), wrap = $("#progWrap"), msg = $("#uploadMsg");
+  wrap.classList.remove("hidden"); prog.style.transform = "scaleX(0)"; msg.textContent = "Uploading shared video… 0%";
+  let lastPct = -1;
+  for (let i = 0; i < 1800; i++) {
     let st = null;
     try { const c = await caches.open("ytauto-share-status"); const r = await c.match("/__share_status"); if (r) st = await r.json(); } catch {}
     if (st && st.state === "uploading") {
       const pct = Number(st.pct) || 0;
-      if (pct !== lastPct) { lastPct = pct; toast(`Uploading shared video… ${pct}%`, 2500); }
-      lastState = "uploading";
+      if (pct !== lastPct) {
+        lastPct = pct;
+        prog.style.transform = `scaleX(${Math.min(1, pct / 100)})`;
+        wrap.setAttribute("aria-valuenow", String(pct));
+        msg.textContent = `Uploading shared video${st.name ? " " + st.name : ""}… ${pct}%`;
+        toast(`Uploading shared video… ${pct}%`, 2500);
+      }
     }
-    if (st && st.state === "done" && st.jobId) { toast("Shared video uploaded", 3500); location.replace(`/?job=${st.jobId}`); return; }
-    if (st && st.state === "failed") { toast("Share failed: " + (st.error || "try uploading in the app"), 8000); return; }
-    await new Promise((r) => setTimeout(r, 500));
+    if (st && st.state === "done" && st.jobId) {
+      prog.style.transform = "scaleX(1)"; msg.textContent = "Shared video uploaded — analyzing…";
+      toast("Shared video uploaded", 3500); location.replace(`/?job=${st.jobId}`); return;
+    }
+    if (st && st.state === "failed") {
+      msg.textContent = "Share failed: " + (st.error || "try uploading in the app");
+      toast("Share failed: " + (st.error || "try uploading in the app"), 8000); return;
+    }
+    await new Promise((r) => setTimeout(r, 400));
   }
+  msg.textContent = "Share upload is taking too long — check the app";
   toast("Share upload is taking too long — check the app", 6000);
 }
 

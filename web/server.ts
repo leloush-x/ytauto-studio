@@ -26,7 +26,7 @@ const DATA = resolve(process.env.YTAUTO_DATA || join(ROOT, "data"));
 const MEDIA = join(DATA, "media"), UPLOADS = join(DATA, "uploads"), THUMBS = join(DATA, "thumbs"), TMP = join(DATA, "tmp");
 const DB_PATH = join(DATA, "ytauto.db");
 const WORKER = process.env.YTAUTO_WORKER || join(ROOT, "blood-worker", "ytauto-worker");
-const CHUNK = 4 * 1024 * 1024, THUMB_MAX = 2 * 1024 * 1024, UPLOAD_COST = 1600, PLAYLIST_COST = 50, CAPTION_COST = 400, DAILY_QUOTA = 10000;
+const CHUNK = 8 * 1024 * 1024, THUMB_MAX = 2 * 1024 * 1024, UPLOAD_COST = 1600, PLAYLIST_COST = 50, CAPTION_COST = 400, DAILY_QUOTA = 10000;
 const ANALYTICS_SCOPE = "https://www.googleapis.com/auth/yt-analytics.readonly";
 const PHOTOS_SCOPE = "https://www.googleapis.com/auth/photospicker.mediaitems.readonly";
 const YT_SCOPES = ["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube", "https://www.googleapis.com/auth/youtube.force-ssl"];
@@ -520,6 +520,22 @@ async function serveStatic(pathname: string) {
 async function handle(req: Request): Promise<Response> {
   const url = new URL(req.url), p = url.pathname, method = req.method;
   if (p === "/healthz") return json({ ok: true, worker: existsSync(WORKER) });
+  // Fallback for Android share target when the service worker is not controlling yet.
+  if (method === "POST" && p === "/share") {
+    try {
+      const form = await req.formData();
+      const f: any = form.get("video") || form.get("file");
+      if (!f || typeof f === "string" || !f.size) return Response.redirect(new URL("/?share=empty", url), 303);
+      const id = randomBytes(12).toString("hex");
+      const name = sanitizeName(f.name || "shared-video.mp4");
+      const stored = `${id}_${name}`, dest = join(MEDIA, stored);
+      await Bun.write(dest, f);
+      const size = (await stat(dest)).size;
+      const job = createJob({ filename: name, stored, mime: f.type || "video/mp4", size, topic: String(form.get("title") || ""), notes: String(form.get("text") || "") });
+      log("ingested from share fallback", job.id);
+      return Response.redirect(new URL(`/?job=${job.id}`, url), 303);
+    } catch { return Response.redirect(new URL("/?share=failed", url), 303); }
+  }
   const publicApi = p === "/api/login" || p === "/api/oauth/callback";
   if (p.startsWith("/api/") && !publicApi && !authed(req)) return fail("auth required", 401);
 
@@ -689,6 +705,7 @@ async function handle(req: Request): Promise<Response> {
       return json(job);
     } catch (e: any) {
       const needs = e.status === 403 || /scope|permission/i.test(String(e.message || ""));
+      log(`photos import failed: ${String(e.message || e).slice(0, 200)}`, 0, "error");
       return json({ error: String(e.message || e), needs_scope: needs }, e.status === 403 ? 403 : 502);
     }
   }
