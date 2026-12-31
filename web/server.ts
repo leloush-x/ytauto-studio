@@ -331,6 +331,23 @@ async function notify(text: string) {
   }
 }
 
+// Persist the OAuth refresh token into Render env so an ephemeral disk wipe does not log the channel out.
+async function persistRefreshToken(token: string) {
+  const key = process.env.RENDER_API_KEY || "", sid = process.env.RENDER_SERVICE_ID || "";
+  if (!key || !sid || !token) return;
+  try {
+    const h = { Authorization: `Bearer ${key}`, "Content-Type": "application/json" };
+    const cur: any = await (await fetch(`https://api.render.com/v1/services/${sid}/env-vars?limit=100`, { headers: h })).json();
+    const items = (Array.isArray(cur) ? cur : cur.envVars || []).map((x: any) => x.envVar || x).filter((x: any) => x?.key);
+    if (items.some((x: any) => x.key === "YOUTUBE_REFRESH_TOKEN" && x.value === token)) return;
+    const envs = items.map((x: any) => ({ key: x.key, value: x.value ?? "" }));
+    const i = envs.findIndex((e: any) => e.key === "YOUTUBE_REFRESH_TOKEN");
+    if (i >= 0) envs[i].value = token; else envs.push({ key: "YOUTUBE_REFRESH_TOKEN", value: token });
+    const r = await fetch(`https://api.render.com/v1/services/${sid}/env-vars`, { method: "PUT", headers: h, body: JSON.stringify(envs) });
+    if (r.ok) log("Refresh token persisted to Render env");
+  } catch { /* token still works in kv until next deploy */ }
+}
+
 let ytToken: { value: string; exp: number; src: string } = { value: "", exp: 0, src: "" };
 async function accessToken() {
   const refresh = kvGet("oauth:refresh_token") || process.env.YOUTUBE_REFRESH_TOKEN || "";
@@ -550,7 +567,7 @@ async function handle(req: Request): Promise<Response> {
     });
     const j: any = await r.json();
     if (!r.ok) return new Response("Token exchange failed: " + (j.error_description || j.error || r.status), { status: 400 });
-    if (j.refresh_token) kvSet("oauth:refresh_token", j.refresh_token);
+    if (j.refresh_token) { kvSet("oauth:refresh_token", j.refresh_token); persistRefreshToken(j.refresh_token); }
     kvSet("oauth:scopes", String(j.scope || (saved.scopes || []).join(" ")));
     kvSet("channel:latest", "");
     ytToken = { value: "", exp: 0, src: "" };
