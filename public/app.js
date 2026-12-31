@@ -167,6 +167,8 @@ function jobCard(j) {
         <textarea name="description" maxlength="5000">${esc(j.description || "")}</textarea>
         <label>Tags (comma separated)</label>
         <input type="text" name="tags" value="${esc((j.tags || []).join(", "))}">
+        <label>Video summary / key points (AI builds title, description bullets &amp; tags from this)</label>
+        <textarea name="notes" maxlength="5000" placeholder="Paste your video summary or key points here…">${esc(j.notes || "")}</textarea>
         <label>Topic (replaces transcript context on regenerate)</label>
         <input type="text" name="topic" maxlength="200" value="${esc(j.topic || "")}">
         ${variants ? `<label>Title variants from AI</label><div class="variants">${variants}</div>` : ""}
@@ -223,12 +225,12 @@ async function onJobAction(ev) {
   try {
     if (act === "save") {
       const tags = val("tags").split(",").map((s) => s.trim()).filter(Boolean);
-      await api(`/api/jobs/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: val("title"), description: val("description"), topic: val("topic"), tags, playlist_id: val("playlist_id") }) });
+      await api(`/api/jobs/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: val("title"), description: val("description"), topic: val("topic"), notes: val("notes"), tags, playlist_id: val("playlist_id") }) });
       toast("Pack saved"); await refresh();
     } else if (act === "generate") {
       el.disabled = true; el.textContent = "Racing providers…"; toast("Blood worker is racing free AI providers…", 6000);
       const fresh = !!card.querySelector("input[name=title]")?.value;
-      const job = await jpost(`/api/jobs/${id}/generate`, { topic: val("topic"), fresh });
+      const job = await jpost(`/api/jobs/${id}/generate`, { topic: val("topic"), notes: val("notes"), fresh });
       if (job.status === "review") toast(job.error || "Needs review — below threshold or blocked word", 5000);
       else toast(`Pack ready via ${job.provider}/${job.model}`, 4000);
       await refresh();

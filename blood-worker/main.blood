@@ -179,7 +179,7 @@ priv fn generate(inp: GenInput) -> GenOut needs { http.Client, std.sys.Env, std.
         rtxt.push(" | ")
     }
     let tr: str = if (inp.transcript.is_empty()) { "none" } else { inp.transcript.clone() }
-    let prompt: str = "You are a YouTube packaging editor. Return ONLY a JSON object (no markdown, no code fences) with keys: titles (array of 5 strings, each under 90 chars, honest and click-worthy), description (string, under 3000 chars, with 2-3 hashtags), tags (array of up to 12 strings), confidence (integer 0-100). Video format: $fmt. Topic: $topic. Notes: ${inp.notes}. Transcript excerpt (may be empty): $tr. Trending reference titles (never copy verbatim): $rtxt"
+    let prompt: str = "You are a YouTube packaging editor. Return ONLY a JSON object (no markdown, no code fences) with keys: titles (array of 5 strings, each under 90 chars, honest and click-worthy), description (string, under 3000 chars), tags (array of up to 12 strings), confidence (integer 0-100). Video format: $fmt. Topic: $topic. Video summary / key points (treat as the source of truth when present): ${inp.notes}. Rules: if the summary is present, all 5 titles must accurately reflect it; the description must start with a 1-2 sentence hook, then a 'Key points:' section with 3-5 short bullet lines (each starting with '- ') drawn from the summary, then a short subscribe CTA, then 2-3 hashtags; tags must closely match the summary topics. Transcript excerpt (may be empty): $tr. Trending reference titles (never copy verbatim): $rtxt"
 
     if (inp.provider == "local") {
         return local_pack(topic.clone(), inp.notes.clone())

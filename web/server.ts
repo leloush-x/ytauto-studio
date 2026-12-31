@@ -91,7 +91,7 @@ function createJob(meta: { filename: string; stored: string; mime: string; size:
   const info = db.query(`INSERT INTO jobs(created,updated,filename,stored,mime,size,duration,width,height,is_short,topic,notes,status,phash)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
     Date.now() / 1000, Date.now() / 1000, meta.filename, meta.stored, meta.mime, meta.size,
-    duration, width, height, short ? 1 : 0, String(meta.topic || "").slice(0, 300), String(meta.notes || "").slice(0, 2000), status, String(meta.phash || "").slice(0, 64),
+    duration, width, height, short ? 1 : 0, String(meta.topic || "").slice(0, 300), String(meta.notes || "").slice(0, 5000), status, String(meta.phash || "").slice(0, 64),
   );
   log("ingested", Number(info.lastInsertRowid));
   return publicJob(db.query("SELECT * FROM jobs WHERE id=?").get(info.lastInsertRowid));
@@ -730,7 +730,7 @@ async function handle(req: Request): Promise<Response> {
     if (method === "PATCH") {
       const b: any = await req.json().catch(() => ({}));
       const cols: string[] = [], vals: any[] = [];
-      const limits: Record<string, number> = { title: 100, description: 5000, topic: 300, notes: 2000, category_id: 5, visibility: 10, publish_at: 40, playlist_id: 40 };
+      const limits: Record<string, number> = { title: 100, description: 5000, topic: 300, notes: 5000, category_id: 5, visibility: 10, publish_at: 40, playlist_id: 40 };
       for (const [k, lim] of Object.entries(limits)) if (k in b) { cols.push(`${k}=?`); vals.push(String(b[k]).slice(0, lim)); }
       if (Array.isArray(b.tags)) { cols.push("tags_json=?"); vals.push(JSON.stringify(b.tags.slice(0, 15).map((x: any) => String(x).slice(0, 50)))); }
       if (!cols.length) return fail("nothing to update");
@@ -754,6 +754,7 @@ async function handle(req: Request): Promise<Response> {
       } else if (action === "generate") {
         const b: any = await req.json().catch(() => ({}));
         if (b.topic) db.query("UPDATE jobs SET topic=?, updated=? WHERE id=?").run(String(b.topic).slice(0, 300), Date.now() / 1000, id);
+        if (typeof b.notes === "string") db.query("UPDATE jobs SET notes=?, updated=? WHERE id=?").run(b.notes.slice(0, 5000), Date.now() / 1000, id);
         await generateFor(id, !!b.fresh);
       } else if (action === "thumbnail") {
         const bytes = new Uint8Array(await req.arrayBuffer());

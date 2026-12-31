@@ -40,7 +40,7 @@ pub fn title_options(topic: str) -> Vec<str> {
 }
 
 pub fn description_for(topic: str, notes: str) -> str {
-    let notes_line: str = if (notes.is_empty()) { "Watch to the end for the key takeaway." } else { notes.clone() }
+    let notes_line: str = if (notes.is_empty()) { "Watch to the end for the key takeaway." } else { "Key points:\n$notes" }
     """
 A quick explanation of $topic: what it is, why it matters, and the one detail most people miss.
 
