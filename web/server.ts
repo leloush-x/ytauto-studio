@@ -292,6 +292,8 @@ async function publishJob(jobId: number, opts: { playlist_id?: string } = {}) {
   const thumb = job.thumb ? join(THUMBS, job.thumb) : "";
   if (playlistId) db.query("UPDATE jobs SET playlist_id=? WHERE id=?").run(playlistId, jobId);
   log("upload started" + (playlistId ? " (+playlist)" : "") + (captions ? " (+captions)" : ""), jobId);
+  const errFile = join(ROOT, "output", "job" + jobId, "upload_error.txt");
+  await rm(errFile, { force: true }).catch(() => {});
   try {
     const res = await runWorker("upload", {
       stem: "job" + jobId, video, thumb, title: job.title, description: job.description,
@@ -304,7 +306,14 @@ async function publishJob(jobId: number, opts: { playlist_id?: string } = {}) {
       captions: captions,
       caption_lang: job.caption_lang || "en",
     }, 3600000);
-    if (!res.ok || !res.video_id) throw new Error(res.error || "upload failed");
+    if (!res.ok || !res.video_id) {
+      // The worker writes the real YouTube response to output/job<id>/upload_error.txt before failing.
+      const detail = await readFile(errFile, "utf8").catch(() => "");
+      const quota = /quotaExceeded|dailyLimitExceeded/i.test(detail);
+      throw new Error(quota
+        ? "YouTube daily quota exceeded (10,000 units/day) — resets at midnight Pacific / 08:00 UTC"
+        : (detail ? detail.replace(/\s+/g, " ").slice(0, 300) : (res.error || "upload failed")));
+    }
     addUsage("upload", UPLOAD_COST, jobId, "videos.insert");
     if (playlistId) addUsage("playlist", PLAYLIST_COST, jobId, "playlistItems.insert");
     if (captions) addUsage("captions", CAPTION_COST, jobId, "captions.insert");
