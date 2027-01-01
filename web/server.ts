@@ -144,7 +144,9 @@ async function runWorker(cmd: string, input: any, timeoutMs = 180000, signal?: A
       child.stderr.on("data", (d) => (err += d));
       child.on("error", (e) => finish(() => rejectJob(e)));
       child.on("close", () => finish(() => {
-        try { resolveJob(JSON.parse(out.trim().split("\n").pop() || "{}")); }
+        const last = out.trim().split("\n").pop() || "";
+        if (!last) return rejectJob(new Error("worker failed: " + (err || out || "no output").trim().slice(0, 300)));
+        try { resolveJob(JSON.parse(last)); }
         catch { rejectJob(new Error("worker bad output: " + (err || out).slice(0, 300))); }
       }));
     });
@@ -288,9 +290,7 @@ async function publishJob(jobId: number, opts: { playlist_id?: string } = {}) {
   const video = join(MEDIA, job.stored);
   if (!existsSync(video)) throw new Error("media file missing");
   const thumb = job.thumb ? join(THUMBS, job.thumb) : "";
-  addUsage("upload", UPLOAD_COST, jobId, "videos.insert");
-  if (playlistId) { addUsage("playlist", PLAYLIST_COST, jobId, "playlistItems.insert"); db.query("UPDATE jobs SET playlist_id=? WHERE id=?").run(playlistId, jobId); }
-  if (captions) addUsage("captions", CAPTION_COST, jobId, "captions.insert");
+  if (playlistId) db.query("UPDATE jobs SET playlist_id=? WHERE id=?").run(playlistId, jobId);
   log("upload started" + (playlistId ? " (+playlist)" : "") + (captions ? " (+captions)" : ""), jobId);
   try {
     const res = await runWorker("upload", {
@@ -300,11 +300,14 @@ async function publishJob(jobId: number, opts: { playlist_id?: string } = {}) {
       self_declared_made_for_kids: false,
       contains_synthetic_media: process.env.YTAUTO_SYNTHETIC === "1",
       playlist_id: playlistId,
-      refresh_token: kvGet("oauth:refresh_token") || "",
+      refresh_token: kvGet("oauth:refresh_token") || process.env.YOUTUBE_REFRESH_TOKEN || "",
       captions: captions,
       caption_lang: job.caption_lang || "en",
     }, 3600000);
     if (!res.ok || !res.video_id) throw new Error(res.error || "upload failed");
+    addUsage("upload", UPLOAD_COST, jobId, "videos.insert");
+    if (playlistId) addUsage("playlist", PLAYLIST_COST, jobId, "playlistItems.insert");
+    if (captions) addUsage("captions", CAPTION_COST, jobId, "captions.insert");
     const status = job.publish_at ? "scheduled" : "published";
     // Verify/repair the real YouTube privacy: the API can force private when the upload request asked for public.
     let actualVis = job.publish_at ? "private" : (job.visibility || "public");
