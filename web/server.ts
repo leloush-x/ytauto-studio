@@ -783,7 +783,7 @@ async function handle(req: Request): Promise<Response> {
     }
   }
 
-  m = p.match(/^\/api\/jobs\/(\d+)\/(analyze|generate|publish|thumbnail|schedule|transcribe|captions)$/);
+  m = p.match(/^\/api\/jobs\/(\d+)\/(analyze|generate|publish|thumbnail|schedule|transcribe|captions|visibility)$/);
   if (method === "POST" && m) {
     const id = Number(m[1]), action = m[2];
     const row: any = db.query("SELECT * FROM jobs WHERE id=?").get(id);
@@ -820,9 +820,29 @@ async function handle(req: Request): Promise<Response> {
       } else if (action === "publish") {
         if (busy.has(id)) return fail("job already running", 409);
         const b: any = await req.json().catch(() => ({}));
+        const vis = ["private", "unlisted", "public"].includes(b.visibility) ? b.visibility : row.visibility || "private";
+        const pa = b.publish_at !== undefined ? String(b.publish_at || "").slice(0, 40) : row.publish_at || "";
+        const pid = (b.playlist_id !== undefined ? String(b.playlist_id || "") : row.playlist_id || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 50);
+        db.query("UPDATE jobs SET visibility=?, publish_at=?, playlist_id=?, updated=? WHERE id=?").run(vis, pa, pid, Date.now() / 1000, id);
         busy.add(id);
-        try { await publishJob(id, { playlist_id: b.playlist_id }); }
+        try { await publishJob(id, { playlist_id: pid }); }
         finally { busy.delete(id); }
+        return json(publicJob(db.query("SELECT * FROM jobs WHERE id=?").get(id)));
+      } else if (action === "visibility") {
+        if (!row.video_id) return fail("job is not uploaded yet — use Publish now with a visibility selected");
+        const b: any = await req.json().catch(() => ({}));
+        const vis = ["private", "unlisted", "public"].includes(b.visibility) ? b.visibility : "";
+        if (!vis) return fail("visibility must be private, unlisted or public");
+        const token = await accessToken();
+        const vr = await fetch("https://www.googleapis.com/youtube/v3/videos?part=status", {
+          method: "PUT", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ id: row.video_id, status: { privacyStatus: vis, selfDeclaredMadeForKids: false } }),
+        });
+        const vd: any = await vr.json();
+        if (!vr.ok) return fail(vd?.error?.message || "YouTube rejected the visibility change", vr.status === 403 ? 403 : 502);
+        const actual = vd.status?.privacyStatus || vis;
+        db.query("UPDATE jobs SET visibility=?, updated=? WHERE id=?").run(actual, Date.now() / 1000, id);
+        log(`visibility set to ${actual}`, id);
         return json(publicJob(db.query("SELECT * FROM jobs WHERE id=?").get(id)));
       } else if (action === "captions") {
         const b: any = await req.json().catch(() => ({}));

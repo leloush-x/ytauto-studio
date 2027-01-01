@@ -209,6 +209,7 @@ function jobCard(j) {
         <div class="row" style="margin-top:10px">
           <button class="btn gold" data-act="schedule" type="button" ${j.video_id ? "disabled" : ""}>Save schedule</button>
           <button class="btn" data-act="publish" type="button" ${j.video_id ? "disabled" : ""}>${j.video_id ? "Uploaded" : "Publish now"}</button>
+          ${j.video_id ? `<button class="btn gold" data-act="visibility" type="button">Update visibility on YouTube</button>` : ""}
         </div>
         <p class="small muted" style="margin-top:8px">Uploads cost 1600 quota units (+50 for playlist). Unaudited Google Cloud projects are forced private by YouTube. Never upload content you don't own.</p>
       </details>
@@ -251,8 +252,16 @@ async function onJobAction(ev) {
       const cost = 1600 + (val("playlist_id") ? 50 : 0) + (card.querySelector("[data-act=captionsfile]")?.closest("details")?.textContent.includes("captions ready") ? 400 : 0);
       if (!confirm(`Upload this video to YouTube now? This spends ${cost} quota units.`)) return;
       el.disabled = true; el.textContent = "Uploading…"; toast("Blood is uploading to YouTube… keep this tab open", 8000);
-      const job = await jpost(`/api/jobs/${id}/publish`, { playlist_id: val("playlist_id") });
-      toast("Uploaded: " + (job.video_id || "ok"), 5000); await refresh();
+      let pa = val("publish_at");
+      if (pa) pa = new Date(pa).toISOString().replace(/\.\d{3}Z$/, "Z");
+      const job = await jpost(`/api/jobs/${id}/publish`, { playlist_id: val("playlist_id"), visibility: val("visibility"), publish_at: pa });
+      toast(`Uploaded (${job.visibility}): ${job.video_id || "ok"}`, 5000); await refresh();
+    } else if (act === "visibility") {
+      el.disabled = true; el.textContent = "Updating…";
+      try {
+        const job = await jpost(`/api/jobs/${id}/visibility`, { visibility: val("visibility") });
+        toast(`Visibility on YouTube is now ${job.visibility}`, 5000); await refresh();
+      } finally { el.disabled = false; el.textContent = "Update visibility on YouTube"; }
     } else if (act === "capture" || act === "capture-title") {
       const src = card.dataset.media;
       if (!src) return toast("Media missing for this job");
