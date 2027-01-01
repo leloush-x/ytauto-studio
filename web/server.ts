@@ -26,7 +26,7 @@ const DATA = resolve(process.env.YTAUTO_DATA || join(ROOT, "data"));
 const MEDIA = join(DATA, "media"), UPLOADS = join(DATA, "uploads"), THUMBS = join(DATA, "thumbs"), TMP = join(DATA, "tmp");
 const DB_PATH = join(DATA, "ytauto.db");
 const WORKER = process.env.YTAUTO_WORKER || join(ROOT, "blood-worker", "ytauto-worker");
-const CHUNK = 8 * 1024 * 1024, THUMB_MAX = 2 * 1024 * 1024, UPLOAD_COST = 1600, PLAYLIST_COST = 50, CAPTION_COST = 400, DAILY_QUOTA = 10000;
+const CHUNK = 8 * 1024 * 1024, THUMB_MAX = 2 * 1024 * 1024, UPLOAD_DAILY = 100, PLAYLIST_COST = 50, CAPTION_COST = 400, THUMB_COST = 50, DAILY_QUOTA = 10000;
 const ANALYTICS_SCOPE = "https://www.googleapis.com/auth/yt-analytics.readonly";
 const PHOTOS_SCOPE = "https://www.googleapis.com/auth/photospicker.mediaitems.readonly";
 const YT_SCOPES = ["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube", "https://www.googleapis.com/auth/youtube.force-ssl"];
@@ -54,7 +54,7 @@ for (const [col, def] of [["phash", "TEXT DEFAULT ''"], ["transcript", "TEXT DEF
   const cols = (db.query("PRAGMA table_info(jobs)").all() as any[]).map((c) => c.name);
   if (!cols.includes(col)) db.exec(`ALTER TABLE jobs ADD COLUMN ${col} ${def}`);
 }
-for (const [k, v] of [["auto", "0"], ["kill", "0"], ["daily_cap", "5"], ["threshold", "70"], ["blocked_words", ""], ["region", "US"]]) {
+for (const [k, v] of [["auto", "0"], ["kill", "0"], ["daily_cap", "100"], ["threshold", "70"], ["blocked_words", ""], ["region", "US"]]) {
   db.query("INSERT OR IGNORE INTO kv(k,v) VALUES(?,?)").run(k, v);
 }
 
@@ -72,7 +72,8 @@ const dayStart = () => {
   const now = Date.now() / 1000;
   return Math.floor((now + offMin * 60) / 86400) * 86400 - offMin * 60;
 };
-const todayUsage = () => kvGet("quota_hit_day", "") === ptDay() ? DAILY_QUOTA : Number((db.query("SELECT COALESCE(SUM(units),0) u FROM usage WHERE ts>=?").get(dayStart()) as any).u);
+// videos.insert has its own 100/day bucket since 1 June 2026; every other method shares the 10,000 units/day pool.
+const todayUsage = () => kvGet("quota_hit_day", "") === ptDay() ? DAILY_QUOTA : Number((db.query("SELECT COALESCE(SUM(units),0) u FROM usage WHERE ts>=? AND kind!='upload'").get(dayStart()) as any).u);
 const todayUploads = () => Number((db.query("SELECT COUNT(*) n FROM usage WHERE ts>=? AND kind='upload'").get(dayStart()) as any).n);
 
 function sanitizeName(name: string) {
@@ -117,7 +118,7 @@ function state() {
     jobs, logs, analytics,
     settings: {
       auto: kvGet("auto") === "1", kill: kvGet("kill") === "1",
-      daily_cap: Number(kvGet("daily_cap", "5")), threshold: Number(kvGet("threshold", "70")),
+      daily_cap: Number(kvGet("daily_cap", "100")), threshold: Number(kvGet("threshold", "70")),
       blocked_words: kvGet("blocked_words", ""), region: kvGet("region", "US"),
       auto_publish: process.env.YTAUTO_AUTO_PUBLISH === "1",
       synthetic_flag: process.env.YTAUTO_SYNTHETIC === "1",
@@ -132,7 +133,7 @@ function state() {
       has_analytics_scope: scopes.includes("yt-analytics.readonly") || scopes.includes("youtube") || scopes.includes("youtube.force-ssl"),
       has_photos_scope: scopes.includes("photospicker.mediaitems.readonly"),
     },
-    quota: { used: todayUsage(), limit: DAILY_QUOTA, upload_cost: UPLOAD_COST, uploads_today: todayUploads() },
+    quota: { used: todayUsage(), limit: DAILY_QUOTA, upload_cost: 1, uploads_today: todayUploads(), uploads_limit: UPLOAD_DAILY },
     chunk_size: CHUNK,
   };
 }
@@ -291,14 +292,16 @@ async function publishJob(jobId: number, opts: { playlist_id?: string } = {}) {
   if (!job) throw new Error("job not found");
   if (job.video_id) throw new Error("already uploaded: " + job.video_id);
   if (!(job.title || "").trim()) throw new Error("generate or write a title first");
-  if (todayUploads() >= Number(kvGet("daily_cap", "5"))) throw new Error(`daily upload cap reached (${kvGet("daily_cap", "5")})`);
+  const cap = Number(kvGet("daily_cap", "100"));
+  if (todayUploads() >= cap) throw new Error(`daily upload cap reached (${cap})`);
+  if (todayUploads() >= UPLOAD_DAILY) throw new Error("YouTube API daily upload allowance reached (100/day) — resets midnight Pacific / 08:00 UTC");
   const playlistId = String(opts.playlist_id ?? job.playlist_id ?? "").trim().replace(/[^A-Za-z0-9_-]/g, "").slice(0, 50);
   const captions = String(job.captions || "");
-  const cost = UPLOAD_COST + (playlistId ? PLAYLIST_COST : 0) + (captions ? CAPTION_COST : 0);
-  if (todayUsage() + cost > DAILY_QUOTA) throw new Error("quota budget would be exceeded (1600 units per upload)");
   const video = join(MEDIA, job.stored);
   if (!existsSync(video)) throw new Error("media file missing");
   const thumb = job.thumb ? join(THUMBS, job.thumb) : "";
+  const cost = (playlistId ? PLAYLIST_COST : 0) + (captions ? CAPTION_COST : 0) + (thumb ? THUMB_COST : 0);
+  if (todayUsage() + cost > DAILY_QUOTA) throw new Error("quota budget would be exceeded for non-upload API calls (thumbnail 50, playlist 50, captions 400) — try again after midnight Pacific / 08:00 UTC");
   if (playlistId) db.query("UPDATE jobs SET playlist_id=? WHERE id=?").run(playlistId, jobId);
   log("upload started" + (playlistId ? " (+playlist)" : "") + (captions ? " (+captions)" : ""), jobId);
   const errFile = join(ROOT, "output", "job" + jobId, "upload_error.txt");
@@ -318,14 +321,20 @@ async function publishJob(jobId: number, opts: { playlist_id?: string } = {}) {
     if (!res.ok || !res.video_id) {
       // The worker writes the real YouTube response to output/job<id>/upload_error.txt before failing.
       const detail = await readFile(errFile, "utf8").catch(() => "");
-      const quota = /quotaExceeded|dailyLimitExceeded/i.test(detail);
-      throw new Error(quota
-        ? "YouTube daily quota exceeded (10,000 units/day) — resets at midnight Pacific / 08:00 UTC"
-        : (detail ? detail.replace(/\s+/g, " ").slice(0, 300) : (res.error || "upload failed")));
+      const flat = detail.replace(/\s+/g, " ").slice(0, 500);
+      if (/uploadLimitExceeded|exceeded the number of videos/i.test(detail)) {
+        throw new Error("Channel daily upload limit reached (YouTube channel limit, separate from API quota) — wait 24 hours, or unlock Advanced features: YouTube Studio → Settings → Channel → Feature eligibility (phone + ID/video verification)");
+      }
+      if (/quotaExceeded|dailyLimitExceeded|RESOURCE_EXHAUSTED|Quota exceeded/i.test(detail)) {
+        kvSet("quota_hit_day", ptDay());
+        throw new Error("YouTube API daily quota exceeded — resets at midnight Pacific / 08:00 UTC");
+      }
+      throw new Error(flat || res.error || "upload failed");
     }
-    addUsage("upload", UPLOAD_COST, jobId, "videos.insert");
+    addUsage("upload", 1, jobId, "videos.insert");
     if (playlistId) addUsage("playlist", PLAYLIST_COST, jobId, "playlistItems.insert");
     if (captions) addUsage("captions", CAPTION_COST, jobId, "captions.insert");
+    if (thumb) addUsage("thumbnail", THUMB_COST, jobId, "thumbnails.set");
     const status = job.publish_at ? "scheduled" : "published";
     // Verify/repair the real YouTube privacy: the API can force private when the upload request asked for public.
     let actualVis = job.publish_at ? "private" : (job.visibility || "public");
@@ -352,7 +361,6 @@ async function publishJob(jobId: number, opts: { playlist_id?: string } = {}) {
     notify(`YTAuto ${status}: ${job.title} https://youtu.be/${res.video_id}`);
     return res;
   } catch (e: any) {
-    if (/quota exceeded/i.test(String(e.message || e))) kvSet("quota_hit_day", ptDay());
     db.query("UPDATE jobs SET error=?, updated=? WHERE id=?").run(String(e.message || e).slice(0, 500), Date.now() / 1000, jobId);
     log("upload failed: " + String(e.message || e), jobId, "error");
     notify(`YTAuto upload failed: ${job.filename}`);
@@ -926,7 +934,7 @@ async function handle(req: Request): Promise<Response> {
   if (method === "POST" && p === "/api/settings") {
     const b: any = await req.json().catch(() => ({}));
     for (const k of ["auto", "kill"]) if (k in b) kvSet(k, b[k] ? "1" : "0");
-    if ("daily_cap" in b) kvSet("daily_cap", String(Math.max(1, Math.min(6, Number(b.daily_cap) || 5))));
+    if ("daily_cap" in b) kvSet("daily_cap", String(Math.max(1, Math.min(100, Number(b.daily_cap) || 100))));
     if ("threshold" in b) { const n = Number(b.threshold); kvSet("threshold", String(Math.max(0, Math.min(100, Number.isFinite(n) ? n : 70)))); }
     if ("blocked_words" in b) kvSet("blocked_words", String(b.blocked_words || "").slice(0, 1000));
     if ("region" in b) kvSet("region", String(b.region || "US").toUpperCase().slice(0, 2));

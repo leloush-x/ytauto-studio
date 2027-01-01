@@ -109,7 +109,7 @@ function renderHeader() {
   const chip = $("#autoChip");
   chip.textContent = s.kill ? "KILLED" : s.auto ? "AUTO ON" : "AUTO OFF";
   chip.className = "chip " + (s.kill ? "red" : s.auto ? "on" : "off");
-  $("#quotaTop").textContent = `${q.used}/${q.limit} units`;
+  $("#quotaTop").textContent = `${q.uploads_today}/${q.uploads_limit ?? 100} uploads`;
 }
 
 /* ---------- jobs ---------- */
@@ -212,7 +212,7 @@ function jobCard(j) {
           <button class="btn" data-act="publish" type="button" ${j.video_id ? "disabled" : ""}>${j.video_id ? "Uploaded" : "Publish now"}</button>
           ${j.video_id ? `<button class="btn gold" data-act="visibility" type="button">Update visibility on YouTube</button>` : ""}
         </div>
-        <p class="small muted" style="margin-top:8px">Uploads cost 1600 quota units (+50 for playlist). Unaudited Google Cloud projects are forced private by YouTube. Never upload content you don't own.</p>
+        <p class="small muted" style="margin-top:8px">Uploads use YouTube's separate 100/day upload bucket. Playlist +50, captions +400, thumbnail +50 from 10,000 other units/day. YouTube's own channel daily upload limit may still apply — wait 24h or unlock Advanced features in YouTube Studio → Settings → Channel → Feature eligibility. Never upload content you don't own.</p>
       </details>
     </div>
   </article>`;
@@ -250,8 +250,8 @@ async function onJobAction(ev) {
       const job = await jpost(`/api/jobs/${id}/schedule`, { publish_at: pa, visibility: val("visibility"), playlist_id: val("playlist_id") });
       toast(job.publish_at ? "Schedule saved" : "Visibility saved"); await refresh();
     } else if (act === "publish") {
-      const cost = 1600 + (val("playlist_id") ? 50 : 0) + (card.querySelector("[data-act=captionsfile]")?.closest("details")?.textContent.includes("captions ready") ? 400 : 0);
-      if (!confirm(`Upload this video to YouTube now? This spends ${cost} quota units.`)) return;
+      const extras = (val("playlist_id") ? 50 : 0) + (card.querySelector("[data-act=captionsfile]")?.closest("details")?.textContent.includes("captions ready") ? 400 : 0);
+      if (!confirm(`Upload this video to YouTube now? Uses 1 of 100 daily uploads${extras ? ` + ${extras} other API units` : ""}.`)) return;
       el.disabled = true; el.textContent = "Uploading…"; toast("Blood is uploading to YouTube… keep this tab open", 8000);
       let pa = val("publish_at");
       if (pa) pa = new Date(pa).toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -571,8 +571,9 @@ function renderSettings() {
   $("#cap").value = s.daily_cap; $("#threshold").value = s.threshold;
   $("#blocked").value = s.blocked_words || "";
   if (s.region) $("#region2").value = s.region;
-  $("#quotaText").textContent = `${S.quota.used} / ${S.quota.limit} units today · ${S.quota.uploads_today}/${s.daily_cap} uploads · resets 00:00 PT (08:00 UTC)`;
-  const pct = Math.min(100, Math.round((S.quota.used / Math.max(1, S.quota.limit)) * 100));
+  const ulim = S.quota.uploads_limit ?? 100;
+  $("#quotaText").textContent = `${S.quota.uploads_today}/${s.daily_cap} uploads (API bucket ${S.quota.uploads_today}/${ulim}) · ${S.quota.used}/${S.quota.limit} other API units · resets 00:00 PT (08:00 UTC)`;
+  const pct = Math.min(100, Math.round(Math.max(S.quota.uploads_today / Math.max(1, Math.min(ulim, s.daily_cap)), S.quota.used / Math.max(1, S.quota.limit)) * 100));
   $("#quotaBar").style.transform = `scaleX(${pct / 100})`;
   const qp = $("#quotaPct"); if (qp) qp.textContent = pct + "%";
   const providers = (s.ai_providers || []).join(", ") || "none";

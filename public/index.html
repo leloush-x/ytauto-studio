@@ -77,7 +77,7 @@
         <div class="step-card" style="--c:#c2871a"><span class="step-ico"><svg class="ico" aria-hidden="true"><use href="#i-upload"/></svg></span><div class="t">Drop a video</div><div class="d">Chunked upload, then the Blood worker writes your title, description and tags.</div></div>
         <div class="step-card" style="--c:#7b5cd6"><span class="step-ico"><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg></span><div class="t">Research trends</div><div class="d">Most-popular by region + search suggestions feed the prompts.</div></div>
         <div class="step-card" style="--c:#2f9467"><span class="step-ico"><svg class="ico" aria-hidden="true"><use href="#i-eye"/></svg></span><div class="t">Review the pack</div><div class="d">Pick a title variant, set a thumbnail, choose visibility.</div></div>
-        <div class="step-card" style="--c:#b3202b"><span class="step-ico"><svg class="ico" aria-hidden="true"><use href="#i-rocket"/></svg></span><div class="t">Publish or schedule</div><div class="d">Blood uploads resumably; 1600 quota units per upload, daily cap enforced.</div></div>
+        <div class="step-card" style="--c:#b3202b"><span class="step-ico"><svg class="ico" aria-hidden="true"><use href="#i-rocket"/></svg></span><div class="t">Publish or schedule</div><div class="d">Blood uploads resumably; separate 100/day upload bucket, channel limits apply.</div></div>
       </div>
     </div>
 
@@ -145,7 +145,7 @@
         <div class="toggle danger" id="tglKill" role="switch" tabindex="0" aria-label="Kill switch" aria-checked="false"></div>
       </div>
       <div class="row" style="margin-top:12px">
-        <div class="grow"><label for="cap">Daily upload cap (1–6)</label><input type="number" id="cap" min="1" max="6"></div>
+        <div class="grow"><label for="cap">Daily upload cap (1–100)</label><input type="number" id="cap" min="1" max="100"></div>
         <div class="grow"><label for="threshold">Confidence threshold (0–100)</label><input type="number" id="threshold" min="0" max="100"></div>
         <div class="grow"><label for="region2">Default region</label>
           <select id="region2"><option>US</option><option>GB</option><option>IN</option><option>CA</option><option>AU</option><option>NG</option><option>RO</option><option>DE</option><option>FR</option><option>BR</option><option>JP</option><option>KR</option></select>
@@ -171,7 +171,7 @@
       <div class="section-head"><h2>Quota ledger</h2><span class="mono muted" id="quotaPct">—</span></div>
       <div class="progress"><i id="quotaBar"></i></div>
       <p class="mono" id="quotaText" style="margin-top:8px"></p>
-      <p class="small muted">10,000 units/day default, resetting at midnight Pacific (08:00 UTC). Upload = 1600 units; playlist add = 50; captions = 400; research = 1. 1600 × 6 = 9600, so the cap defaults to 5 for headroom. For more uploads, use the Copy pack button and upload in YouTube Studio (no API quota), or request a quota extension from Google.</p>
+      <p class="small muted">Since June 2026 YouTube gives each project a separate bucket of 100 uploads/day (1 unit each), plus 10,000 units/day for all other calls (thumbnail 50, playlist 50, captions 400, visibility update 50, research 1). API quotas reset at midnight Pacific (08:00 UTC, 07:00 UTC in summer). YouTube also caps uploads per channel over 24 hours independently of API quota — unverified/new channels are lower; raise it by enabling Advanced features: YouTube Studio → Settings → Channel → Feature eligibility (phone + ID/video verification). For unlimited manual uploads, use Copy pack and upload in YouTube Studio.</p>
     </div>
     <div class="panel">
       <h2>Activity log</h2>
