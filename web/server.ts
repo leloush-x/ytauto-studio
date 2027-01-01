@@ -62,8 +62,17 @@ const kvGet = (k: string, d = "") => (db.query("SELECT v FROM kv WHERE k=?").get
 const kvSet = (k: string, v: string) => db.query("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").run(k, v);
 const addUsage = (kind: string, units: number, jobId = 0, note = "") => db.query("INSERT INTO usage(ts,kind,units,job_id,note) VALUES(?,?,?,?,?)").run(Date.now() / 1000, kind, units, jobId, note);
 const log = (msg: string, jobId = 0, level = "info") => db.query("INSERT INTO logs(ts,job_id,level,msg) VALUES(?,?,?,?)").run(Date.now() / 1000, jobId, level, msg.slice(0, 500));
-const dayStart = () => { const d = new Date(); d.setUTCHours(0, 0, 0, 0); return d.getTime() / 1000; };
-const todayUsage = () => Number((db.query("SELECT COALESCE(SUM(units),0) u FROM usage WHERE ts>=?").get(dayStart()) as any).u);
+// YouTube quota resets at midnight America/Los_Angeles, not UTC.
+const PT_DAY = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit" });
+const ptDay = () => PT_DAY.format(new Date());
+const dayStart = () => {
+  const parts = new Intl.DateTimeFormat("en-US", { timeZone: "America/Los_Angeles", timeZoneName: "longOffset" }).formatToParts(new Date());
+  const m = (parts.find((x) => x.type === "timeZoneName")?.value || "GMT-08:00").match(/GMT([+-])(\d{2}):?(\d{2})?/);
+  const offMin = m ? (m[1] === "-" ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3] || 0)) : -480;
+  const now = Date.now() / 1000;
+  return Math.floor((now + offMin * 60) / 86400) * 86400 - offMin * 60;
+};
+const todayUsage = () => kvGet("quota_hit_day", "") === ptDay() ? DAILY_QUOTA : Number((db.query("SELECT COALESCE(SUM(units),0) u FROM usage WHERE ts>=?").get(dayStart()) as any).u);
 const todayUploads = () => Number((db.query("SELECT COUNT(*) n FROM usage WHERE ts>=? AND kind='upload'").get(dayStart()) as any).n);
 
 function sanitizeName(name: string) {
@@ -343,6 +352,7 @@ async function publishJob(jobId: number, opts: { playlist_id?: string } = {}) {
     notify(`YTAuto ${status}: ${job.title} https://youtu.be/${res.video_id}`);
     return res;
   } catch (e: any) {
+    if (/quota exceeded/i.test(String(e.message || e))) kvSet("quota_hit_day", ptDay());
     db.query("UPDATE jobs SET error=?, updated=? WHERE id=?").run(String(e.message || e).slice(0, 500), Date.now() / 1000, jobId);
     log("upload failed: " + String(e.message || e), jobId, "error");
     notify(`YTAuto upload failed: ${job.filename}`);
@@ -419,7 +429,7 @@ function redirectUri(req: Request) { return process.env.YTAUTO_OAUTH_REDIRECT ||
 async function fetchChannel(force = false) {
   const cached = kvGet("channel:latest", "");
   if (!force && cached) {
-    try { const c = JSON.parse(cached); if (Date.now() / 1000 - c.ts < 21600) return c; } catch {}
+    try { const c = JSON.parse(cached); if (Date.now() / 1000 - c.ts < 600) return c; } catch {}
   }
   const token = await accessToken();
   const cr = await fetch("https://www.googleapis.com/youtube/v3/channels?part=snippet,brandingSettings,contentDetails,statistics&mine=true", { headers: { Authorization: `Bearer ${token}` } });

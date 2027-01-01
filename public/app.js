@@ -197,6 +197,7 @@ function jobCard(j) {
         <button class="btn sm" data-act="generate" type="button">${j.title ? "Regenerate pack" : "Generate pack"}</button>
         <button class="btn sm ghost" data-act="research" type="button">Research</button>
         <button class="btn sm ghost" data-act="save" type="button">Save</button>
+        <button class="btn sm ghost" data-act="copy" type="button">Copy pack</button>
         <button class="btn sm red" data-act="delete" type="button">Delete</button>
       </div>
       <details>
@@ -255,13 +256,17 @@ async function onJobAction(ev) {
       let pa = val("publish_at");
       if (pa) pa = new Date(pa).toISOString().replace(/\.\d{3}Z$/, "Z");
       const job = await jpost(`/api/jobs/${id}/publish`, { playlist_id: val("playlist_id"), visibility: val("visibility"), publish_at: pa });
-      toast(`Uploaded (${job.visibility}): ${job.video_id || "ok"}`, 5000); await refresh();
+      toast(`Uploaded (${job.visibility}): ${job.video_id || "ok"}`, 5000); await refresh(); await loadChannel(true);
     } else if (act === "visibility") {
       el.disabled = true; el.textContent = "Updating…";
       try {
         const job = await jpost(`/api/jobs/${id}/visibility`, { visibility: val("visibility") });
-        toast(`Visibility on YouTube is now ${job.visibility}`, 5000); await refresh();
+        toast(`Visibility on YouTube is now ${job.visibility}`, 5000); await refresh(); await loadChannel(true);
       } finally { el.disabled = false; el.textContent = "Update visibility on YouTube"; }
+    } else if (act === "copy") {
+      const text = `${val("title")}\n\n${val("description")}\n\nTags: ${val("tags")}`;
+      try { await navigator.clipboard.writeText(text); toast("Copied title, description & tags — paste into YouTube Studio", 5000); }
+      catch { toast("Copy failed — select the text manually", 4000); }
     } else if (act === "capture" || act === "capture-title") {
       const src = card.dataset.media;
       if (!src) return toast("Media missing for this job");
@@ -566,7 +571,7 @@ function renderSettings() {
   $("#cap").value = s.daily_cap; $("#threshold").value = s.threshold;
   $("#blocked").value = s.blocked_words || "";
   if (s.region) $("#region2").value = s.region;
-  $("#quotaText").textContent = `${S.quota.used} / ${S.quota.limit} units today · ${S.quota.uploads_today}/${s.daily_cap} uploads`;
+  $("#quotaText").textContent = `${S.quota.used} / ${S.quota.limit} units today · ${S.quota.uploads_today}/${s.daily_cap} uploads · resets 00:00 PT (08:00 UTC)`;
   const pct = Math.min(100, Math.round((S.quota.used / Math.max(1, S.quota.limit)) * 100));
   $("#quotaBar").style.transform = `scaleX(${pct / 100})`;
   const qp = $("#quotaPct"); if (qp) qp.textContent = pct + "%";
@@ -814,4 +819,4 @@ splitTitle($("#channelTitle"), $("#channelTitle").textContent);
 setupReveal(); setupTheme(); setupPointerEffects(); initFire();
 setupNav(); setupUpload(); setupSettings(); setupInstall();
 watchShare().catch(() => {});
-refresh().then(handleDeepLinks).then(loadChannel).catch((e) => { if (e.message !== "Login required") toast(e.message, 5000); });
+refresh().then(handleDeepLinks).then(() => loadChannel(true)).catch((e) => { if (e.message !== "Login required") toast(e.message, 5000); });

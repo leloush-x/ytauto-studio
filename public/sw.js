@@ -1,4 +1,4 @@
-const CACHE = "ytauto-v8";
+const CACHE = "ytauto-v9";
 const SHARE_CACHE = "ytauto-share-status";
 const SHARE_KEY = "/__share_status";
 const SHELL = ["/", "/styles.css", "/app.js", "/manifest.webmanifest", "/icon.svg", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png", "/fonts/fredoka-latin.woff2", "/fonts/nunito-sans-latin.woff2"];
