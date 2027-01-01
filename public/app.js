@@ -153,6 +153,7 @@ function jobCard(j) {
         ${j.has_captions ? `<span class="pill">CC captions</span>` : ""}
       </div>
       ${j.error ? `<div class="error-box">${esc(j.error)}</div>` : ""}
+      ${j.retry_at ? `<div class="small muted">Auto-retry scheduled: ${new Date(j.retry_at * 1000).toLocaleString()}</div>` : ""}
       ${j.publish_at ? `<div class="small muted">Scheduled for ${esc(j.publish_at)} · ${esc(j.visibility || "private")}</div>` : ""}
       ${j.thumb_url ? `<img class="thumb-preview" src="${j.thumb_url}" alt="Thumbnail for ${esc(j.filename)}">` : ""}
       <details ${j.thumb_url ? "" : "open"}>

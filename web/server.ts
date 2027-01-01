@@ -43,18 +43,18 @@ CREATE TABLE IF NOT EXISTS jobs (
   title TEXT DEFAULT '', description TEXT DEFAULT '', tags_json TEXT DEFAULT '[]', variants_json TEXT DEFAULT '[]',
   confidence INTEGER DEFAULT 0, provider TEXT DEFAULT '', model TEXT DEFAULT '', scored_by TEXT DEFAULT '', score_reason TEXT DEFAULT '',
   thumb TEXT DEFAULT '', publish_at TEXT DEFAULT '', visibility TEXT DEFAULT 'private', category_id TEXT DEFAULT '22',
-  video_id TEXT DEFAULT '', error TEXT DEFAULT ''
+  video_id TEXT DEFAULT '', error TEXT DEFAULT '', retry_at REAL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS usage (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, kind TEXT, units INTEGER, job_id INTEGER DEFAULT 0, note TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS logs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, job_id INTEGER DEFAULT 0, level TEXT DEFAULT 'info', msg TEXT DEFAULT '');
 `);
 // Lightweight migrations for DBs created by earlier builds.
-for (const [col, def] of [["phash", "TEXT DEFAULT ''"], ["transcript", "TEXT DEFAULT ''"], ["playlist_id", "TEXT DEFAULT ''"], ["captions", "TEXT DEFAULT ''"], ["caption_lang", "TEXT DEFAULT 'en'"]]) {
+for (const [col, def] of [["phash", "TEXT DEFAULT ''"], ["transcript", "TEXT DEFAULT ''"], ["playlist_id", "TEXT DEFAULT ''"], ["captions", "TEXT DEFAULT ''"], ["caption_lang", "TEXT DEFAULT 'en'"], ["retry_at", "REAL DEFAULT 0"]]) {
   const cols = (db.query("PRAGMA table_info(jobs)").all() as any[]).map((c) => c.name);
   if (!cols.includes(col)) db.exec(`ALTER TABLE jobs ADD COLUMN ${col} ${def}`);
 }
-for (const [k, v] of [["auto", "0"], ["kill", "0"], ["daily_cap", "100"], ["threshold", "70"], ["blocked_words", ""], ["region", "US"]]) {
+for (const [k, v] of [["auto", "0"], ["kill", "0"], ["daily_cap", "100"], ["threshold", "70"], ["blocked_words", ""], ["region", "IN"]]) {
   db.query("INSERT OR IGNORE INTO kv(k,v) VALUES(?,?)").run(k, v);
 }
 
@@ -75,6 +75,7 @@ const dayStart = () => {
 // videos.insert has its own 100/day bucket since 1 June 2026; every other method shares the 10,000 units/day pool.
 const todayUsage = () => kvGet("quota_hit_day", "") === ptDay() ? DAILY_QUOTA : Number((db.query("SELECT COALESCE(SUM(units),0) u FROM usage WHERE ts>=? AND kind!='upload'").get(dayStart()) as any).u);
 const todayUploads = () => Number((db.query("SELECT COUNT(*) n FROM usage WHERE ts>=? AND kind='upload'").get(dayStart()) as any).n);
+const nextPtMidnight = () => dayStart() + 86400;
 
 function sanitizeName(name: string) {
   const b = basename(name || "video.mp4").replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._]+/, "");
@@ -323,11 +324,15 @@ async function publishJob(jobId: number, opts: { playlist_id?: string } = {}) {
       const detail = await readFile(errFile, "utf8").catch(() => "");
       const flat = detail.replace(/\s+/g, " ").slice(0, 500);
       if (/uploadLimitExceeded|exceeded the number of videos/i.test(detail)) {
-        throw new Error("Channel daily upload limit reached (YouTube channel limit, separate from API quota) — wait 24 hours, or unlock Advanced features: YouTube Studio → Settings → Channel → Feature eligibility (phone + ID/video verification)");
+        const ra = Date.now() / 1000 + 86400;
+        db.query("UPDATE jobs SET retry_at=? WHERE id=?").run(ra, jobId);
+        throw new Error("Channel daily upload limit reached (YouTube channel limit, separate from API quota) — auto-retry in 24 hours. To raise it now: YouTube Studio → Settings → Channel → Feature eligibility (phone + ID/video verification)");
       }
       if (/quotaExceeded|dailyLimitExceeded|RESOURCE_EXHAUSTED|Quota exceeded/i.test(detail)) {
         kvSet("quota_hit_day", ptDay());
-        throw new Error("YouTube API daily quota exceeded — resets at midnight Pacific / 08:00 UTC");
+        const ra = nextPtMidnight();
+        db.query("UPDATE jobs SET retry_at=? WHERE id=?").run(ra, jobId);
+        throw new Error("YouTube API daily quota exceeded — auto-retry after midnight Pacific reset");
       }
       throw new Error(flat || res.error || "upload failed");
     }
@@ -356,7 +361,7 @@ async function publishJob(jobId: number, opts: { playlist_id?: string } = {}) {
         actualVis = got;
       } catch (e: any) { log("visibility verify failed: " + String(e?.message || e), jobId, "error"); }
     }
-    db.query("UPDATE jobs SET video_id=?, visibility=?, status=?, error='', updated=? WHERE id=?").run(res.video_id, actualVis, status, Date.now() / 1000, jobId);
+    db.query("UPDATE jobs SET video_id=?, visibility=?, status=?, error='', retry_at=0, updated=? WHERE id=?").run(res.video_id, actualVis, status, Date.now() / 1000, jobId);
     log(`uploaded ${res.video_id}${res.playlist_ok ? " (playlist ok)" : playlistId ? " (playlist failed)" : ""}${res.caption_ok ? " (captions ok)" : captions ? " (captions failed)" : ""}`, jobId);
     notify(`YTAuto ${status}: ${job.title} https://youtu.be/${res.video_id}`);
     return res;
@@ -984,6 +989,22 @@ if (!kvGet("oauth:scopes") && (process.env.YOUTUBE_REFRESH_TOKEN || kvGet("oauth
 
 const hostname = process.env.YTAUTO_HOST || process.env.HOST || "0.0.0.0";
 const port = Number(process.env.YTAUTO_PORT || process.env.PORT || 8787);
+// Auto-retry uploads that hit YouTube's daily quota (midnight PT) or channel limit (24h).
+async function processRetries() {
+  if (kvGet("kill", "0") === "1") return;
+  const due = db.query("SELECT id FROM jobs WHERE retry_at>0 AND retry_at<=? AND video_id='' ORDER BY retry_at LIMIT 5").all(Date.now() / 1000) as any[];
+  for (const row of due) {
+    if (busy.has(row.id)) continue;
+    busy.add(row.id);
+    db.query("UPDATE jobs SET retry_at=0 WHERE id=?").run(row.id);
+    log("auto-retry upload", row.id);
+    try { await publishJob(row.id, {}); }
+    catch { /* error + next retry_at already saved by publishJob */ }
+    finally { busy.delete(row.id); }
+  }
+}
+setInterval(() => { processRetries().catch(() => {}); }, 60000);
+
 Bun.serve({ hostname, port, idleTimeout: 120, async fetch(req) {
   try { return await handle(req); }
   catch (e: any) { log("unhandled: " + String(e.message || e), 0, "error"); return fail(String(e.message || e), 500); }
