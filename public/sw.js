@@ -1,4 +1,4 @@
-const CACHE = "ytauto-v7";
+const CACHE = "ytauto-v8";
 const SHARE_CACHE = "ytauto-share-status";
 const SHARE_KEY = "/__share_status";
 const SHELL = ["/", "/styles.css", "/app.js", "/manifest.webmanifest", "/icon.svg", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png", "/fonts/fredoka-latin.woff2", "/fonts/nunito-sans-latin.woff2"];
@@ -7,7 +7,7 @@ self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
 });
 self.addEventListener("activate", (e) => {
-  e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE && k !== SHARE_CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
+  e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE && k !== SHARE_CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim()).then(() => self.clients.matchAll({ type: "window" })).then((cs) => cs.forEach((c) => c.navigate(c.url).catch(() => {}))));
 });
 
 async function setShareStatus(status) {

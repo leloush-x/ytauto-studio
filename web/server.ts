@@ -88,10 +88,10 @@ function createJob(meta: { filename: string; stored: string; mime: string; size:
   const duration = Number(meta.duration || 0), width = Number(meta.width || 0), height = Number(meta.height || 0);
   const short = isShort(duration, width, height);
   const status = duration && width && height ? "analyzed" : "ingested";
-  const info = db.query(`INSERT INTO jobs(created,updated,filename,stored,mime,size,duration,width,height,is_short,topic,notes,status,phash)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+  const info = db.query(`INSERT INTO jobs(created,updated,filename,stored,mime,size,duration,width,height,is_short,topic,notes,status,phash,visibility)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
     Date.now() / 1000, Date.now() / 1000, meta.filename, meta.stored, meta.mime, meta.size,
-    duration, width, height, short ? 1 : 0, String(meta.topic || "").slice(0, 300), String(meta.notes || "").slice(0, 5000), status, String(meta.phash || "").slice(0, 64),
+    duration, width, height, short ? 1 : 0, String(meta.topic || "").slice(0, 300), String(meta.notes || "").slice(0, 5000), status, String(meta.phash || "").slice(0, 64), "public",
   );
   log("ingested", Number(info.lastInsertRowid));
   return publicJob(db.query("SELECT * FROM jobs WHERE id=?").get(info.lastInsertRowid));
@@ -306,7 +306,27 @@ async function publishJob(jobId: number, opts: { playlist_id?: string } = {}) {
     }, 3600000);
     if (!res.ok || !res.video_id) throw new Error(res.error || "upload failed");
     const status = job.publish_at ? "scheduled" : "published";
-    db.query("UPDATE jobs SET video_id=?, status=?, error='', updated=? WHERE id=?").run(res.video_id, status, Date.now() / 1000, jobId);
+    // Verify/repair the real YouTube privacy: the API can force private when the upload request asked for public.
+    let actualVis = job.publish_at ? "private" : (job.visibility || "public");
+    if (!job.publish_at) {
+      try {
+        const token = await accessToken();
+        const gr = await fetch(`https://www.googleapis.com/youtube/v3/videos?part=status&id=${encodeURIComponent(res.video_id)}`, { headers: { Authorization: `Bearer ${token}` } });
+        const gd: any = await gr.json();
+        let got = gd?.items?.[0]?.status?.privacyStatus || actualVis;
+        if (got !== actualVis) {
+          const ur = await fetch("https://www.googleapis.com/youtube/v3/videos?part=status", {
+            method: "PUT", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ id: res.video_id, status: { privacyStatus: actualVis, selfDeclaredMadeForKids: false } }),
+          });
+          const ud: any = await ur.json();
+          if (ur.ok && ud?.status?.privacyStatus) got = ud.status.privacyStatus;
+          log(`privacy was ${gd?.items?.[0]?.status?.privacyStatus || "unknown"}, requested ${actualVis}, now ${got}`, jobId);
+        }
+        actualVis = got;
+      } catch (e: any) { log("visibility verify failed: " + String(e?.message || e), jobId, "error"); }
+    }
+    db.query("UPDATE jobs SET video_id=?, visibility=?, status=?, error='', updated=? WHERE id=?").run(res.video_id, actualVis, status, Date.now() / 1000, jobId);
     log(`uploaded ${res.video_id}${res.playlist_ok ? " (playlist ok)" : playlistId ? " (playlist failed)" : ""}${res.caption_ok ? " (captions ok)" : captions ? " (captions failed)" : ""}`, jobId);
     notify(`YTAuto ${status}: ${job.title} https://youtu.be/${res.video_id}`);
     return res;
