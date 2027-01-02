@@ -1,11 +1,13 @@
 // YTAuto web process (Bun): static PWA + async JSON API + SQLite job store.
 // Heavy automation (AI providers, YouTube resumable upload) is delegated to the Blood worker binary.
 import { Database } from "bun:sqlite";
-import { spawn } from "node:child_process";
-import { appendFile, mkdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { basename, extname, join, resolve, sep } from "node:path";
-import { randomBytes, createHash, timingSafeEqual } from "node:crypto";
+import { timingSafeEqual } from "node:crypto";
+
+const sha256 = (v: string) => new Bun.CryptoHasher("sha256").update(v).digest("hex");
+const randomHex = (n: number) => Buffer.from(crypto.getRandomValues(new Uint8Array(n))).toString("hex");
 
 const ROOT = resolve(import.meta.dir, "..");
 const STATIC = join(ROOT, "public");
@@ -14,7 +16,7 @@ const STATIC = join(ROOT, "public");
 for (const envPath of [process.env.YTAUTO_ENV, join(ROOT, ".env"), "/home/youtube-automation/.env"]) {
   if (!envPath) continue;
   try {
-    const envText = await readFile(envPath, "utf8");
+    const envText = await Bun.file(envPath).text();
     for (const line of envText.split("\n")) {
       const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)$/);
       if (m && !process.env[m[1]]) process.env[m[1]] = m[2].trim().replace(/^["']|["']$/g, "");
@@ -50,7 +52,7 @@ CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS logs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, job_id INTEGER DEFAULT 0, level TEXT DEFAULT 'info', msg TEXT DEFAULT '');
 `);
 // Lightweight migrations for DBs created by earlier builds.
-for (const [col, def] of [["phash", "TEXT DEFAULT ''"], ["transcript", "TEXT DEFAULT ''"], ["playlist_id", "TEXT DEFAULT ''"], ["captions", "TEXT DEFAULT ''"], ["caption_lang", "TEXT DEFAULT 'en'"], ["retry_at", "REAL DEFAULT 0"]]) {
+for (const [col, def] of [["phash", "TEXT DEFAULT ''"], ["transcript", "TEXT DEFAULT ''"], ["playlist_id", "TEXT DEFAULT ''"], ["captions", "TEXT DEFAULT ''"], ["caption_lang", "TEXT DEFAULT 'en'"], ["retry_at", "REAL DEFAULT 0"], ["type_override", "TEXT DEFAULT ''"], ["auto_flow", "INTEGER DEFAULT 0"]]) {
   const cols = (db.query("PRAGMA table_info(jobs)").all() as any[]).map((c) => c.name);
   if (!cols.includes(col)) db.exec(`ALTER TABLE jobs ADD COLUMN ${col} ${def}`);
 }
@@ -82,6 +84,14 @@ function sanitizeName(name: string) {
   return (b || "video.mp4").slice(-120);
 }
 const isShort = (duration: number, w: number, h: number) => !!(duration > 0 && duration <= 180 && w > 0 && h > 0 && w <= h);
+const normType = (v: any) => (v === "short" || v === "long" ? v : "");
+const resolveShort = (override: string, duration: number, w: number, h: number) =>
+  override === "short" ? true : override === "long" ? false : isShort(duration, w, h);
+// Uploads auto-publish public by default; env can only disable with YTAUTO_AUTO_PUBLISH=0, UI setting wins.
+const autoPublishEnabled = () => kvGet("auto_publish", process.env.YTAUTO_AUTO_PUBLISH === "0" ? "0" : "1") === "1";
+const overrideFromBody = (b: any) =>
+  b && "type_override" in b ? normType(b.type_override)
+    : b && typeof b.is_short === "boolean" ? (b.is_short ? "short" : "long") : "";
 
 function publicJob(row: any) {
   if (!row) return null;
@@ -89,20 +99,23 @@ function publicJob(row: any) {
   const { tags_json, variants_json, captions, ...rest } = row;
   const quota = Number((db.query("SELECT COALESCE(SUM(units),0) u FROM usage WHERE job_id=?").get(row.id) as any).u);
   return {
-    ...rest, tags, variants, is_short: !!row.is_short, quota_units: quota, has_captions: !!captions,
+    ...rest, tags, variants, is_short: !!row.is_short, auto_flow: !!row.auto_flow, type_override: row.type_override || "",
+    quota_units: quota, has_captions: !!captions,
     media_url: "/media/" + encodeURIComponent(row.stored),
-    thumb_url: row.thumb ? "/thumbs/" + encodeURIComponent(row.thumb) : "",
+    thumb_url: row.thumb ? "/thumbs/" + encodeURIComponent(row.thumb) + "?v=" + Math.round((Number(row.updated) || 0) * 1000) : "",
   };
 }
 
-function createJob(meta: { filename: string; stored: string; mime: string; size: number; topic: string; notes: string; duration?: number; width?: number; height?: number; phash?: string }) {
+function createJob(meta: { filename: string; stored: string; mime: string; size: number; topic: string; notes: string; duration?: number; width?: number; height?: number; phash?: string; type_override?: string; auto_flow?: boolean }) {
   const duration = Number(meta.duration || 0), width = Number(meta.width || 0), height = Number(meta.height || 0);
-  const short = isShort(duration, width, height);
+  const typeOverride = normType(meta.type_override);
+  const short = resolveShort(typeOverride, duration, width, height);
   const status = duration && width && height ? "analyzed" : "ingested";
-  const info = db.query(`INSERT INTO jobs(created,updated,filename,stored,mime,size,duration,width,height,is_short,topic,notes,status,phash,visibility)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+  const info = db.query(`INSERT INTO jobs(created,updated,filename,stored,mime,size,duration,width,height,is_short,type_override,auto_flow,topic,notes,status,phash,visibility)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
     Date.now() / 1000, Date.now() / 1000, meta.filename, meta.stored, meta.mime, meta.size,
-    duration, width, height, short ? 1 : 0, String(meta.topic || "").slice(0, 300), String(meta.notes || "").slice(0, 5000), status, String(meta.phash || "").slice(0, 64), "public",
+    duration, width, height, short ? 1 : 0, typeOverride, meta.auto_flow ? 1 : 0,
+    String(meta.topic || "").slice(0, 300), String(meta.notes || "").slice(0, 5000), status, String(meta.phash || "").slice(0, 64), "public",
   );
   log("ingested", Number(info.lastInsertRowid));
   return publicJob(db.query("SELECT * FROM jobs WHERE id=?").get(info.lastInsertRowid));
@@ -121,7 +134,7 @@ function state() {
       auto: kvGet("auto") === "1", kill: kvGet("kill") === "1",
       daily_cap: Number(kvGet("daily_cap", "100")), threshold: Number(kvGet("threshold", "70")),
       blocked_words: kvGet("blocked_words", ""), region: kvGet("region", "US"),
-      auto_publish: process.env.YTAUTO_AUTO_PUBLISH === "1",
+      auto_publish: autoPublishEnabled(),
       synthetic_flag: process.env.YTAUTO_SYNTHETIC === "1",
       has_youtube: !!(process.env.YOUTUBE_REFRESH_TOKEN || oauthRefresh),
       has_ai_keys: aiCandidates().length > 0,
@@ -129,7 +142,7 @@ function state() {
       ai_keys: aiCandidates().length,
       auth_required: !!process.env.YTAUTO_PASSWORD, worker_ready: existsSync(WORKER),
       ffmpeg: !!Bun.which("ffmpeg"),
-      oauth_connected: !!oauthRefresh,
+      oauth_connected: !!(process.env.YOUTUBE_REFRESH_TOKEN || oauthRefresh) && !String(process.env.YOUTUBE_REFRESH_TOKEN || oauthRefresh).startsWith("disabled"),
       // Live-verified: the existing youtube/youtube.force-ssl grants can call Analytics reports; explicit scope also works.
       has_analytics_scope: scopes.includes("yt-analytics.readonly") || scopes.includes("youtube") || scopes.includes("youtube.force-ssl"),
       has_photos_scope: scopes.includes("photospicker.mediaitems.readonly"),
@@ -141,27 +154,30 @@ function state() {
 
 async function runWorker(cmd: string, input: any, timeoutMs = 180000, signal?: AbortSignal): Promise<any> {
   if (!existsSync(WORKER)) throw new Error("Blood worker binary missing: " + WORKER);
-  const tmp = join(TMP, `${cmd}-${Date.now()}-${randomBytes(4).toString("hex")}.json`);
+  const tmp = join(TMP, `${cmd}-${Date.now()}-${randomHex(4)}.json`);
   await writeFile(tmp, JSON.stringify(input), { mode: 0o600 });
+  let child: ReturnType<typeof Bun.spawn> | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const onAbort = () => child?.kill("SIGKILL");
   try {
-    return await new Promise((resolveJob, rejectJob) => {
-      const child = spawn(WORKER, [cmd, tmp], { cwd: ROOT, env: process.env });
-      let out = "", err = "";
-      const finish = (fn: () => void) => { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); fn(); };
-      const onAbort = () => child.kill("SIGKILL");
-      if (signal) { if (signal.aborted) onAbort(); else signal.addEventListener("abort", onAbort, { once: true }); }
-      const timer = setTimeout(() => { child.kill("SIGKILL"); finish(() => rejectJob(new Error("worker timeout"))); }, timeoutMs);
-      child.stdout.on("data", (d) => (out += d));
-      child.stderr.on("data", (d) => (err += d));
-      child.on("error", (e) => finish(() => rejectJob(e)));
-      child.on("close", () => finish(() => {
-        const last = out.trim().split("\n").pop() || "";
-        if (!last) return rejectJob(new Error("worker failed: " + (err || out || "no output").trim().slice(0, 300)));
-        try { resolveJob(JSON.parse(last)); }
-        catch { rejectJob(new Error("worker bad output: " + (err || out).slice(0, 300))); }
-      }));
-    });
-  } finally { await rm(tmp, { force: true }); }
+    child = Bun.spawn([WORKER, cmd, tmp], { cwd: ROOT, env: process.env, stdout: "pipe", stderr: "pipe" });
+    if (signal) { if (signal.aborted) onAbort(); else signal.addEventListener("abort", onAbort, { once: true }); }
+    const outP = new Response(child.stdout as ReadableStream).text();
+    const errP = new Response(child.stderr as ReadableStream).text();
+    const exited = child.exited;
+    const timedOut = new Promise<never>((_, reject) => { timer = setTimeout(() => { child?.kill("SIGKILL"); reject(new Error("worker timeout")); }, timeoutMs); });
+    const code = await Promise.race([exited, timedOut]);
+    const [out, err] = await Promise.all([outP, errP]);
+    if (code !== 0 && !out.trim()) throw new Error("worker failed: " + (err || out || "no output").trim().slice(0, 300));
+    const last = out.trim().split("\n").pop() || "";
+    if (!last) throw new Error("worker failed: " + (err || out || "no output").trim().slice(0, 300));
+    try { return JSON.parse(last); }
+    catch { throw new Error("worker bad output: " + (err || out).slice(0, 300)); }
+  } finally {
+    if (timer) clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+    await rm(tmp, { force: true });
+  }
 }
 
 // Free AI providers and key pools. Panel/process env wins; .env is loaded at boot.
@@ -187,7 +203,7 @@ function aiCandidates() {
 
 // Per-key cooldown after a whole batch fails (rate limit / upstream error).
 const cooldowns = new Map<string, number>();
-const keyId = (c: { provider: string; key: string }) => createHash("sha256").update(c.provider + c.key).digest("hex").slice(0, 16);
+const keyId = (c: { provider: string; key: string }) => sha256(c.provider + c.key).slice(0, 16);
 
 // Race the fastest provider/key batch; losers are killed as soon as one wins.
 async function raceGenerate(base: any, batchSize = 5): Promise<any> {
@@ -253,7 +269,7 @@ async function generateFor(jobId: number, fresh = false) {
     research = (cached.titles || []).slice(0, 10);
   } catch {}
   const transcript = String(job.transcript || "").slice(0, 2500);
-  const cacheKey = "ai_cache:" + createHash("sha256").update(JSON.stringify({ topic, notes: job.notes || "", is_short: !!job.is_short, research, transcript })).digest("hex");
+  const cacheKey = "ai_cache:" + sha256(JSON.stringify({ topic, notes: job.notes || "", is_short: !!job.is_short, research, transcript }));
   let res: any = null;
   if (!fresh) {
     try {
@@ -272,7 +288,8 @@ async function generateFor(jobId: number, fresh = false) {
   const threshold = Number(kvGet("threshold", "70"));
   const confidence = Number(res.confidence || 0);
   const hit = blockedHit([title, res.description || "", ...(res.tags || [])].join(" "));
-  let status = confidence < threshold ? "review" : "generated";
+  // Auto-flow uploads publish without a review stop, so confidence alone never blocks them (blocked words still do).
+  let status = confidence < threshold && !job.auto_flow ? "review" : "generated";
   let error = "";
   if (hit) { status = "review"; error = `Blocked word: ${hit}`; }
   if (status === "generated" && job.thumb) status = "thumbnailed";
@@ -321,7 +338,7 @@ async function publishJob(jobId: number, opts: { playlist_id?: string } = {}) {
     }, 3600000);
     if (!res.ok || !res.video_id) {
       // The worker writes the real YouTube response to output/job<id>/upload_error.txt before failing.
-      const detail = await readFile(errFile, "utf8").catch(() => "");
+      const detail = await Bun.file(errFile).text().catch(() => "");
       const flat = detail.replace(/\s+/g, " ").slice(0, 500);
       if (/uploadLimitExceeded|exceeded the number of videos/i.test(detail)) {
         const ra = Date.now() / 1000 + 86400;
@@ -362,6 +379,7 @@ async function publishJob(jobId: number, opts: { playlist_id?: string } = {}) {
       } catch (e: any) { log("visibility verify failed: " + String(e?.message || e), jobId, "error"); }
     }
     db.query("UPDATE jobs SET video_id=?, visibility=?, status=?, error='', retry_at=0, updated=? WHERE id=?").run(res.video_id, actualVis, status, Date.now() / 1000, jobId);
+    if (kvGet("analysis:latest", "")) kvSet("analysis:latest", "");
     log(`uploaded ${res.video_id}${res.playlist_ok ? " (playlist ok)" : playlistId ? " (playlist failed)" : ""}${res.caption_ok ? " (captions ok)" : captions ? " (captions failed)" : ""}`, jobId);
     notify(`YTAuto ${status}: ${job.title} https://youtu.be/${res.video_id}`);
     return res;
@@ -409,7 +427,7 @@ async function persistRefreshToken(token: string) {
 let ytToken: { value: string; exp: number; src: string } = { value: "", exp: 0, src: "" };
 async function accessToken() {
   const refresh = kvGet("oauth:refresh_token") || process.env.YOUTUBE_REFRESH_TOKEN || "";
-  if (!refresh) throw new Error("YouTube OAuth not configured");
+  if (!refresh || refresh.startsWith("disabled")) throw new Error("YouTube OAuth not configured");
   if (ytToken.value && ytToken.src === refresh && Date.now() < ytToken.exp - 60000) return ytToken.value;
   const r = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -507,6 +525,383 @@ async function research(region: string, q: string) {
   return out;
 }
 
+/* ---------- Channel analysis, diagnostics, retention, AI coach ---------- */
+const ISO_DUR = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$/;
+function isoDuration(s: string) {
+  const m = String(s || "").match(ISO_DUR);
+  return m ? Number(m[1] || 0) * 3600 + Number(m[2] || 0) * 60 + Number(m[3] || 0) : 0;
+}
+const ytDay = (d: Date) => d.toISOString().slice(0, 10);
+async function ytGetToken(url: string, token: string, init: RequestInit = {}) {
+  const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+  if (init.body) headers["Content-Type"] = "application/json";
+  const r = await fetch(url, { ...init, headers: { ...headers, ...((init.headers as any) || {}) } });
+  const d: any = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(d?.error?.message || `YouTube API ${r.status}`), { status: r.status });
+  return d;
+}
+async function analyticsQuery(token: string, params: Record<string, string>) {
+  const u = new URL("https://youtubeanalytics.googleapis.com/v2/reports");
+  u.search = new URLSearchParams({ ids: "channel==MINE", ...params }).toString();
+  return ytGetToken(u.toString(), token);
+}
+function tableRows(d: any) {
+  const headers: string[] = (d.columnHeaders || []).map((h: any) => h.name);
+  return (d.rows || []).map((row: any[]) => Object.fromEntries(headers.map((h, i) => [h, row[i]])));
+}
+function median(nums: number[]) {
+  const a = nums.filter((n) => Number.isFinite(n)).sort((x, y) => x - y);
+  if (!a.length) return 0;
+  const m = Math.floor(a.length / 2);
+  return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+}
+function aiCache() {
+  try { return JSON.parse(kvGet("analysis:ai", "null")); } catch { return null; }
+}
+
+async function fetchAnalysis(force = false) {
+  const cachedRaw = kvGet("analysis:latest", "");
+  if (!force && cachedRaw) {
+    try {
+      const c = JSON.parse(cachedRaw);
+      if (Date.now() / 1000 - c.ts < 300) return { ...c, ai: aiCache() };
+    } catch {}
+  }
+  const token = await accessToken();
+  const now = new Date();
+  const end = ytDay(now), start = ytDay(new Date(now.getTime() - 27 * 864e5));
+  const cr = await ytGetToken("https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&mine=true", token);
+  const ch = cr.items?.[0];
+  if (!ch) throw new Error("No YouTube channel found for this Google account");
+  const uploads = ch.contentDetails?.relatedPlaylists?.uploads || "";
+  const pItems: any[] = [];
+  if (uploads) {
+    let pageToken = "";
+    for (let page = 0; page < 2; page++) {
+      const pu = new URL("https://www.googleapis.com/youtube/v3/playlistItems");
+      pu.search = new URLSearchParams({ part: "contentDetails", playlistId: uploads, maxResults: "50", ...(pageToken ? { pageToken } : {}) }).toString();
+      const pj = await ytGetToken(pu.toString(), token).catch(() => null);
+      if (!pj) break;
+      pItems.push(...(pj.items || []));
+      pageToken = pj.nextPageToken || "";
+      if (!pageToken) break;
+    }
+  }
+  const ids = [...new Set<string>(pItems.map((it: any) => it.contentDetails?.videoId).filter(Boolean))];
+  const vmap = new Map<string, any>();
+  for (let i = 0; i < ids.length; i += 50) {
+    const chunk = ids.slice(i, i + 50);
+    const vr = await ytGetToken(`https://www.googleapis.com/youtube/v3/videos?part=snippet,statistics,contentDetails,status&id=${encodeURIComponent(chunk.join(","))}`, token);
+    for (const v of vr.items || []) vmap.set(v.id, v);
+  }
+  const recent: any = { ok: false, error: "", perVideo: {}, daily: [] as any[] };
+  try {
+    const vrep = tableRows(await analyticsQuery(token, {
+      startDate: start, endDate: end,
+      metrics: "views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,likes,comments,shares,subscribersGained",
+      dimensions: "video", maxResults: "50", sort: "-views",
+    }));
+    const drep = tableRows(await analyticsQuery(token, {
+      startDate: start, endDate: end, metrics: "views,estimatedMinutesWatched,subscribersGained,subscribersLost", dimensions: "day", sort: "day",
+    }));
+    recent.ok = true;
+    for (const r of vrep) recent.perVideo[r.video] = r;
+    recent.daily = drep.map((r: any) => ({
+      date: r.day, views: Number(r.views || 0), watch_minutes: Number(r.estimatedMinutesWatched || 0),
+      subscribers_gained: Number(r.subscribersGained || 0), subscribers_lost: Number(r.subscribersLost || 0),
+    }));
+  } catch (e: any) { recent.error = String(e?.message || e).slice(0, 300); }
+
+  const videos = ids.map((id) => {
+    const v = vmap.get(id);
+    if (!v) return null;
+    const sn = v.snippet || {}, st = v.statistics || {}, cd = v.contentDetails || {}, sta = v.status || {};
+    const duration_sec = isoDuration(cd.duration || "");
+    const published = sn.publishedAt || "";
+    const age_days = published ? Math.max(0.5, (Date.now() - Date.parse(published)) / 864e5) : 0;
+    const views = Number(st.viewCount || 0), likes = Number(st.likeCount || 0), comments = Number(st.commentCount || 0);
+    const a = recent.perVideo[id];
+    const metrics = a ? {
+      views: Number(a.views || 0), watch_minutes: Number(a.estimatedMinutesWatched || 0),
+      avg_view_duration: Number(a.averageViewDuration || 0),
+      retention_pct: a.averageViewPercentage !== undefined && a.averageViewPercentage !== null ? Number(a.averageViewPercentage) : null,
+      likes: Number(a.likes || 0), comments: Number(a.comments || 0), shares: Number(a.shares || 0),
+      subscribers_gained: Number(a.subscribersGained || 0),
+    } : null;
+    return {
+      id, title: sn.title || "", description: sn.description || "",
+      published_at: published, published_ts: published ? Date.parse(published) / 1000 : 0,
+      thumbnail: `/api/channel/thumb/${id}`,
+      duration_sec, is_short: duration_sec > 0 && duration_sec <= 180,
+      privacy: sta.privacyStatus || "", tags_count: (sn.tags || []).length,
+      title_len: String(sn.title || "").length, has_description: !!(sn.description || "").trim(),
+      views, likes, comments, age_days: Math.round(age_days * 10) / 10,
+      views_per_day: age_days ? Math.round((views / age_days) * 10) / 10 : views,
+      engagement_rate: views ? Math.round(((likes + comments) / views) * 1000) / 10 : 0,
+      recent: metrics, analytics_available: !!metrics,
+    };
+  }).filter((v): v is NonNullable<typeof v> => !!v);
+
+  const sumOf = (fn: (v: any) => number) => videos.reduce((acc, v) => acc + (Number(fn(v)) || 0), 0);
+  const withRecent = videos.filter((v) => v.recent);
+  const recentSum = (k: string) => withRecent.reduce((acc, v) => acc + Number(v.recent[k] || 0), 0);
+  const recentWeighted = (k: string) => {
+    if (!withRecent.length) return 0;
+    const tw = withRecent.reduce((acc, v) => acc + Number(v.recent.views || 0), 0);
+    if (tw > 0) return withRecent.reduce((acc, v) => acc + Number(v.recent[k] || 0) * Number(v.recent.views || 0), 0) / tw;
+    return withRecent.reduce((acc, v) => acc + Number(v.recent[k] || 0), 0) / withRecent.length;
+  };
+  const medViews = median(videos.map((v) => v.views));
+  const avgEngagement = videos.length ? Math.round((sumOf((v) => v.engagement_rate) / videos.length) * 10) / 10 : 0;
+  const lifetimeViews = sumOf((v) => v.views), lifetimeLikes = sumOf((v) => v.likes), lifetimeComments = sumOf((v) => v.comments);
+
+  const diagnostics: any[] = [];
+  const addDiag = (id: string, level: string, title: string, detail: string, action = "") => diagnostics.push({ id, level, title, detail, action });
+  if (recent.error) {
+    addDiag("analytics-unavailable", "warn", "YouTube Analytics unavailable", recent.error, "Reconnect Google from Settings so retention and 28-day metrics can load.");
+  }
+  const perDay = new Map<string, number>();
+  for (const v of videos) if (v.published_ts) {
+    const day = PT_DAY.format(new Date(v.published_ts * 1000));
+    perDay.set(day, (perDay.get(day) || 0) + 1);
+  }
+  const peakDay = [...perDay.entries()].sort((a, b) => b[1] - a[1])[0];
+  if (peakDay && peakDay[1] >= 8) {
+    addDiag("daily-cap", "warn", `Daily channel cap reached (${peakDay[1]} uploads on ${peakDay[0]})`,
+      "YouTube limits how many videos a channel can upload per Pacific day (often 8 before verification). Extra uploads are rejected until the next reset.",
+      "Verify the channel in YouTube Studio → Settings → Channel → Feature eligibility, or spread uploads across days.");
+  } else if (peakDay && peakDay[1] >= 4) {
+    addDiag("upload-batching", "info", `Uploads are batched (${peakDay[1]} videos on ${peakDay[0]})`,
+      "Several videos share the same release day, so they compete for the same audience and test window.", "Try 1–2 uploads per day.");
+  }
+  const zeroViews = videos.filter((v) => v.views === 0).length;
+  if (zeroViews) {
+    addDiag("zero-views", zeroViews >= Math.max(2, Math.ceil(videos.length * 0.25)) ? "warn" : "info",
+      `${zeroViews} video${zeroViews === 1 ? " has" : "s have"} zero views`,
+      "These uploads have not picked up distribution yet. Check title, thumbnail and whether the topic has search demand.",
+      "Open the Videos tab and compare them with your top performer.");
+  }
+  const lowViews = videos.filter((v) => medViews > 0 && v.views < medViews * 0.25);
+  if (lowViews.length) {
+    addDiag("low-performers", "info", `${lowViews.length} video${lowViews.length === 1 ? "" : "s"} below 25% of median views`,
+      `Median views is ${medViews}. Lowest: ${lowViews.slice(0, 3).map((v) => `“${v.title}” (${v.views})`).join(", ")}.`,
+      "Rework title/thumbnail or unlist content that does not match the channel promise.");
+  }
+  const shorts = videos.filter((v) => v.is_short), longs = videos.filter((v) => !v.is_short);
+  const avg = (arr: any[], k: string) => arr.length ? arr.reduce((acc, v) => acc + Number(v[k] || 0), 0) / arr.length : 0;
+  if (shorts.length && longs.length) {
+    const sAvg = avg(shorts, "views"), lAvg = avg(longs, "views");
+    addDiag("format-mix", sAvg > lAvg * 1.15 ? "good" : lAvg > sAvg * 1.15 ? "good" : "info",
+      `Shorts average ${Math.round(sAvg)} views · long-form ${Math.round(lAvg)}`,
+      `${shorts.length} Shorts and ${longs.length} long videos. ${sAvg >= lAvg ? "Shorts" : "Long-form"} currently has the higher average views.`,
+      sAvg >= lAvg ? "Use Shorts as the discovery top-of-funnel and link them to long-form." : "Lean into long-form topics and clip Shorts from them.");
+  } else if (shorts.length >= 2 || longs.length >= 2) {
+    addDiag("format-only", "info", `All ${videos.length} videos are ${shorts.length ? "Shorts" : "long-form"}`,
+      "A mixed format lets you compare discovery vs watch-time performance.", "Test the other format with the manual Short/Long switch.");
+  }
+  const retentionVideos = withRecent.filter((v) => v.recent && v.recent.retention_pct !== null && Number(v.recent.retention_pct) > 0);
+  let avgRetention = 0;
+  if (retentionVideos.length) {
+    const tw = retentionVideos.reduce((acc, v) => acc + Number(v.recent.views || 0), 0);
+    avgRetention = tw > 0
+      ? retentionVideos.reduce((acc, v) => acc + Number(v.recent.retention_pct) * Number(v.recent.views || 0), 0) / tw
+      : retentionVideos.reduce((acc, v) => acc + Number(v.recent.retention_pct), 0) / retentionVideos.length;
+    const best = [...retentionVideos].sort((a, b) => Number(b.recent.retention_pct) - Number(a.recent.retention_pct))[0];
+    addDiag("retention", avgRetention < 35 ? "warn" : avgRetention >= 50 ? "good" : "info",
+      `Average retention ${avgRetention.toFixed(1)}%`,
+      `${retentionVideos.length} video${retentionVideos.length === 1 ? "" : "s"} with retention data. Best: “${best.title}” at ${Number(best.recent.retention_pct).toFixed(1)}%.`,
+      "Strong first 30 seconds and open loops early; compare the retention curve in the Videos tab.");
+  } else if (!recent.error) {
+    addDiag("retention-pending", "info", "Retention data is still pending",
+      "YouTube Analytics can lag 1–2 days for new uploads; retention curves appear after views are processed.", "");
+  }
+  if (lifetimeViews > 0) {
+    const engRate = Math.round(((lifetimeLikes + lifetimeComments) / lifetimeViews) * 1000) / 10;
+    if (lifetimeViews >= 30 && lifetimeComments === 0) {
+      addDiag("no-comments", "warn", "No comments yet", `You have ${lifetimeViews} views and ${lifetimeLikes} likes, but no comments.`,
+        "Ask one specific question at the end of each video and reply to every comment to start conversations.");
+    } else if (engRate < 1) {
+      addDiag("engagement", "info", `Engagement rate ${engRate}%`, "Likes plus comments per view is under 1%.", "Add a clear, low-effort question or poll prompt.");
+    } else {
+      addDiag("engagement", "good", `Engagement rate ${engRate}%`, `${lifetimeLikes} likes and ${lifetimeComments} comments across ${lifetimeViews} views.`, "Keep replying to commenters to reinforce the habit.");
+    }
+  }
+  const longTitles = videos.filter((v) => v.title_len > 60);
+  if (longTitles.length) {
+    addDiag("title-length", "info", `${longTitles.length} title${longTitles.length === 1 ? "" : "s"} over 60 characters`,
+      "Long titles truncate in mobile search and Suggested feeds.", "Keep the hook in the first 40–55 characters.");
+  }
+  const missingDesc = videos.filter((v) => !v.has_description);
+  if (missingDesc.length) {
+    addDiag("missing-description", "info", `${missingDesc.length} video${missingDesc.length === 1 ? "" : "s"} without a description`,
+      "Descriptions help search context and give viewers next steps.", "Add a short 2–3 sentence summary grounded in the actual video.");
+  }
+  const scoreOrder = { critical: 0, warn: 1, info: 2, good: 3 } as Record<string, number>;
+  diagnostics.sort((a, b) => (scoreOrder[a.level] ?? 9) - (scoreOrder[b.level] ?? 9));
+
+  const sn = ch.snippet || {}, st = ch.statistics || {};
+  const out = {
+    ok: true, ts: Date.now() / 1000,
+    channel: {
+      id: ch.id || "", title: String(sn.title || "").trim(),
+      handle: sn.customUrl ? (String(sn.customUrl).startsWith("@") ? sn.customUrl : "@" + sn.customUrl) : "",
+      description: sn.description || "", avatar: sn.thumbnails?.high?.url || sn.thumbnails?.default?.url || "",
+      published_at: sn.publishedAt || "", country: sn.country || "", uploads,
+      stats: { videos: Number(st.videoCount || 0), subscribers: Number(st.subscriberCount || 0), views: Number(st.viewCount || 0) },
+    },
+    period: { start, end, days: 28 },
+    totals: {
+      lifetime: { videos: videos.length, views: lifetimeViews, likes: lifetimeLikes, comments: lifetimeComments },
+      recent: {
+        // Per-video rows can lag behind the daily report; fall back to daily totals so cards match the chart.
+        rows: withRecent.length,
+        views: withRecent.length ? recentSum("views") : recent.daily.reduce((a: number, d: any) => a + Number(d.views || 0), 0),
+        watch_minutes: withRecent.length ? recentSum("watch_minutes") : recent.daily.reduce((a: number, d: any) => a + Number(d.watch_minutes || 0), 0),
+        likes: recentSum("likes"), comments: recentSum("comments"), shares: recentSum("shares"),
+        subscribers_gained: recent.daily.reduce((a: number, d: any) => a + Number(d.subscribers_gained || 0), 0),
+        avg_view_duration: recentWeighted("avg_view_duration"), avg_view_percentage: recentWeighted("retention_pct"),
+      },
+    },
+    daily: recent.daily,
+    analytics_ok: recent.ok, analytics_error: recent.error || null,
+    videos, diagnostics,
+    benchmarks: { median_views: medViews, avg_retention: Math.round(avgRetention * 10) / 10, avg_engagement_rate: avgEngagement },
+  };
+  kvSet("analysis:latest", JSON.stringify(out));
+  return { ...out, ai: aiCache() };
+}
+
+async function fetchRetention(videoId: string) {
+  const cacheKey = "retention:" + videoId;
+  const cached = kvGet(cacheKey, "");
+  if (cached) {
+    try { const c = JSON.parse(cached); if (Date.now() / 1000 - c.ts < 1800) return c; } catch {}
+  }
+  const token = await accessToken();
+  const today = new Date();
+  const end = ytDay(today), start = ytDay(new Date(today.getTime() - 364 * 864e5));
+  try {
+    const d = await analyticsQuery(token, {
+      startDate: start, endDate: end,
+      metrics: "audienceWatchRatio,relativeRetentionPerformance",
+      dimensions: "elapsedVideoTimeRatio", filters: `video==${videoId}`,
+      sort: "elapsedVideoTimeRatio", maxResults: "100",
+    });
+    const rows = tableRows(d).map((r: any) => ({
+      ratio: Number(r.elapsedVideoTimeRatio || 0),
+      audience: Number(r.audienceWatchRatio || 0),
+      relative: Number(r.relativeRetentionPerformance || 0),
+    })).filter((r: any) => Number.isFinite(r.ratio));
+    const out = { ok: true, video_id: videoId, rows, ts: Date.now() / 1000 };
+    kvSet(cacheKey, JSON.stringify(out));
+    return out;
+  } catch (e: any) {
+    return { ok: false, video_id: videoId, error: String(e?.message || e).slice(0, 300), rows: [], ts: Date.now() / 1000 };
+  }
+}
+
+// Direct OpenAI-compatible chat using the same free key pool (used for channel-wide analysis, not metadata).
+async function aiChat(messages: any[], maxTokens = 1500, timeoutMs = 45000) {
+  const cands = aiCandidates();
+  if (!cands.length) throw new Error("No AI provider keys configured");
+  for (let i = 0; i < cands.length; i += 3) {
+    const batch = cands.slice(i, i + 3);
+    const ac = new AbortController();
+    try {
+      const win = await Promise.any(batch.map(async (c) => {
+        const timer = setTimeout(() => ac.abort(), timeoutMs);
+        try {
+          const r = await fetch(c.url, {
+            method: "POST", signal: ac.signal,
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${c.key}` },
+            body: JSON.stringify({ model: c.model, messages, temperature: 0.35, max_tokens: maxTokens }),
+          });
+          const d: any = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(d?.error?.message || `HTTP ${r.status}`);
+          const content = d?.choices?.[0]?.message?.content;
+          if (!content) throw new Error("empty AI response");
+          return { content: String(content), provider: c.provider, model: c.model };
+        } finally { clearTimeout(timer); }
+      }));
+      ac.abort();
+      return win;
+    } catch {
+      for (const c of batch) cooldowns.set(keyId(c), Date.now() + 60_000);
+    }
+  }
+  throw new Error("All AI providers failed");
+}
+
+function parseAiJson(text: string) {
+  let s = String(text || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "").trim();
+  const a = s.indexOf("{"), b = s.lastIndexOf("}");
+  if (a >= 0 && b > a) s = s.slice(a, b + 1);
+  return JSON.parse(s);
+}
+const strList = (v: any, max: number, len = 240) => (Array.isArray(v) ? v : []).map((x) => String(x ?? "").trim()).filter(Boolean).slice(0, max).map((x) => x.slice(0, len));
+
+async function generateAiInsights() {
+  const analysis: any = await fetchAnalysis(false);
+  const vids = [...analysis.videos];
+  const top = [...vids].sort((a, b) => b.views - a.views).slice(0, 12);
+  const worst = [...vids].sort((a, b) => a.views - b.views).slice(0, 5);
+  const compact = (v: any) => ({
+    title: v.title, format: v.is_short ? "short" : "long", duration_sec: v.duration_sec,
+    views: v.views, views_per_day: v.views_per_day, likes: v.likes, comments: v.comments,
+    recent_views: v.recent?.views ?? null, retention_pct: v.recent?.retention_pct ?? null,
+    published: v.published_at ? v.published_at.slice(0, 10) : "",
+  });
+  const context = {
+    channel: { title: analysis.channel.title, handle: analysis.channel.handle, stats: analysis.channel.stats },
+    period_days: 28,
+    lifetime_totals: analysis.totals.lifetime,
+    recent_totals: analysis.totals.recent,
+    benchmarks: analysis.benchmarks,
+    diagnostics: analysis.diagnostics.map((d: any) => ({ level: d.level, title: d.title })),
+    top_videos: top.map(compact),
+    lowest_videos: worst.map(compact),
+    uploads_by_day_last_14: analysis.videos.reduce((acc: Record<string, number>, v: any) => {
+      if (v.published_ts && Date.now() / 1000 - v.published_ts < 14 * 86400) {
+        const day = ytDay(new Date(v.published_ts * 1000));
+        acc[day] = (acc[day] || 0) + 1;
+      }
+      return acc;
+    }, {}),
+  };
+  const system = [
+    "You are a precise YouTube growth analyst and content strategist for a small creator channel.",
+    "Use ONLY the numbers and facts in the JSON data provided. Never invent names, events, or claims about what a video contains.",
+    "Be direct, specific and practical. No generic 'post consistently' filler unless tied to the data.",
+    "Return strict JSON only with this shape:",
+    '{"summary":string,"strengths":string[],"problems":string[],"next_videos":[{"title":string,"format":"short"|"long","hook":string,"why":string}],"experiments":string[],"posting_plan":string}',
+    "Give 3 strengths, 3 problems, 4 next_videos, 3 experiments. Keep every string under 220 characters.",
+  ].join(" ");
+  const res = await aiChat([
+    { role: "system", content: system },
+    { role: "user", content: "Channel data (JSON):\n" + JSON.stringify(context) },
+  ], 1700);
+  let parsed: any;
+  try { parsed = parseAiJson(res.content); }
+  catch { throw new Error("AI returned invalid JSON — try again"); }
+  const next = (Array.isArray(parsed.next_videos) ? parsed.next_videos : []).slice(0, 5).map((v: any) => ({
+    title: String(v?.title || "").trim().slice(0, 120),
+    format: v?.format === "long" ? "long" : "short",
+    hook: String(v?.hook || "").trim().slice(0, 220),
+    why: String(v?.why || "").trim().slice(0, 220),
+  })).filter((v: any) => v.title);
+  const out = {
+    ok: true, ts: Date.now() / 1000,
+    summary: String(parsed.summary || "").trim().slice(0, 600),
+    strengths: strList(parsed.strengths, 4), problems: strList(parsed.problems, 4),
+    next_videos: next, experiments: strList(parsed.experiments, 5),
+    posting_plan: String(parsed.posting_plan || "").trim().slice(0, 400),
+    provider: res.provider, model: res.model,
+    based_on: { videos: vids.length, lifetime_views: analysis.totals.lifetime.views, generated_ts: analysis.ts },
+  };
+  kvSet("analysis:ai", JSON.stringify(out));
+  return out;
+}
+
 const srtTime = (sec: number) => {
   const ms = Math.max(0, Math.round((Number(sec) || 0) * 1000));
   const h = Math.floor(ms / 3600000), m = Math.floor((ms % 3600000) / 60000), s = Math.floor((ms % 60000) / 1000), r = ms % 1000;
@@ -544,7 +939,7 @@ async function downloadPhotoItem(sessionId: string, itemId: string) {
   if (!resp.ok) throw Object.assign(new Error("Photo download failed: " + resp.status), { status: resp.status });
   const mime = item.mediaFile.mimeType || "video/mp4";
   const name = sanitizeName(item.mediaFile.filename || `${itemId}.${mime.startsWith("video/") ? "mp4" : "jpg"}`);
-  const id = randomBytes(12).toString("hex");
+  const id = randomHex(12);
   const stored = `${id}_${name}`, dest = join(MEDIA, stored);
   await Bun.write(dest, resp);
   const size = (await stat(dest)).size;
@@ -552,7 +947,7 @@ async function downloadPhotoItem(sessionId: string, itemId: string) {
 }
 
 const authEnabled = () => !!process.env.YTAUTO_PASSWORD;
-const cookieValue = () => createHash("sha256").update("ytauto:" + (process.env.YTAUTO_PASSWORD || "")).digest("hex");
+const cookieValue = () => sha256("ytauto:" + (process.env.YTAUTO_PASSWORD || ""));
 const json = (data: any, status = 200, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...headers } });
 const fail = (msg: string, status = 400) => json({ error: msg }, status);
@@ -572,7 +967,8 @@ async function serveStatic(pathname: string) {
     if (extname(rel)) return fail("not found", 404);
     target = join(STATIC, "index.html");
   }
-  return new Response(Bun.file(target), { headers: { "Cache-Control": rel === "sw.js" ? "no-cache" : "public, max-age=3600" } });
+  const noCache = ["index.html", "sw.js", "app.js", "styles.css"].includes(rel);
+  return new Response(Bun.file(target), { headers: { "Cache-Control": noCache ? "no-cache" : "public, max-age=3600" } });
 }
 
 async function handle(req: Request): Promise<Response> {
@@ -584,12 +980,12 @@ async function handle(req: Request): Promise<Response> {
       const form = await req.formData();
       const f: any = form.get("video") || form.get("file");
       if (!f || typeof f === "string" || !f.size) return Response.redirect(new URL("/?share=empty", url), 303);
-      const id = randomBytes(12).toString("hex");
+      const id = randomHex(12);
       const name = sanitizeName(f.name || "shared-video.mp4");
       const stored = `${id}_${name}`, dest = join(MEDIA, stored);
       await Bun.write(dest, f);
       const size = (await stat(dest)).size;
-      const job = createJob({ filename: name, stored, mime: f.type || "video/mp4", size, topic: String(form.get("title") || ""), notes: String(form.get("text") || "") });
+      const job = createJob({ filename: name, stored, mime: f.type || "video/mp4", size, topic: String(form.get("title") || ""), notes: String(form.get("text") || ""), type_override: overrideFromBody({ type_override: form.get("type_override") }), auto_flow: true });
       log("ingested from share fallback", job.id);
       return Response.redirect(new URL(`/?job=${job.id}`, url), 303);
     } catch { return Response.redirect(new URL("/?share=failed", url), 303); }
@@ -615,7 +1011,7 @@ async function handle(req: Request): Promise<Response> {
     const scopes = [...YT_SCOPES];
     if (want === "all" || want === "analytics" || want.includes("analytics")) scopes.push(ANALYTICS_SCOPE);
     if (want === "all" || want === "photos" || want.includes("photos")) scopes.push(PHOTOS_SCOPE);
-    const state = randomBytes(16).toString("hex");
+    const state = randomHex(16);
     const redirect_uri = redirectUri(req);
     kvSet("oauth:state:" + state, JSON.stringify({ redirect_uri, ts: Date.now() / 1000, scopes }));
     const au = new URL("https://accounts.google.com/o/oauth2/v2/auth");
@@ -721,6 +1117,21 @@ async function handle(req: Request): Promise<Response> {
     } catch (e: any) { return fail(String(e.message || e), 502); }
   }
 
+  // ---- Channel analysis / retention / AI coach ----
+  if (method === "GET" && p === "/api/analysis") {
+    try { return json(await fetchAnalysis(url.searchParams.get("refresh") === "1")); }
+    catch (e: any) { return fail(String(e.message || e), 502); }
+  }
+  const retMatch = p.match(/^\/api\/analysis\/video\/([A-Za-z0-9_-]{6,20})\/retention$/);
+  if (method === "GET" && retMatch) {
+    try { return json(await fetchRetention(retMatch[1])); }
+    catch (e: any) { return fail(String(e.message || e), 502); }
+  }
+  if (method === "POST" && p === "/api/analysis/ai") {
+    try { return json(await generateAiInsights()); }
+    catch (e: any) { return fail(String(e.message || e), 502); }
+  }
+
   // ---- Google Photos Picker ----
   if (method === "POST" && p === "/api/photos/session") {
     try {
@@ -763,7 +1174,7 @@ async function handle(req: Request): Promise<Response> {
       const b: any = await req.json().catch(() => ({}));
       if (!b.session_id || !b.item_id) return fail("session_id and item_id required");
       const f = await downloadPhotoItem(String(b.session_id), String(b.item_id));
-      const job = createJob({ ...f, topic: String(b.topic || ""), notes: String(b.notes || "") });
+      const job = createJob({ ...f, topic: String(b.topic || ""), notes: String(b.notes || ""), type_override: overrideFromBody(b), auto_flow: true });
       log(`imported from Google Photos: ${f.name}`, job.id);
       notify(`YTAuto imported from Photos: ${f.name} (job ${job.id})`);
       return json(job);
@@ -777,7 +1188,7 @@ async function handle(req: Request): Promise<Response> {
   // ---- Resumable chunk uploads ----
   if (method === "POST" && p === "/api/upload/init") {
     const b: any = await req.json().catch(() => ({}));
-    const id = randomBytes(12).toString("hex");
+    const id = randomHex(12);
     await writeFile(join(UPLOADS, id + ".json"), JSON.stringify({ name: sanitizeName(b.name), mime: b.mime || "video/mp4", size: Number(b.size || 0) }));
     await writeFile(join(UPLOADS, id + ".part"), new Uint8Array());
     return json({ id, chunk_size: CHUNK });
@@ -786,7 +1197,7 @@ async function handle(req: Request): Promise<Response> {
   if (method === "PUT" && m) {
     const id = m[1], metaPath = join(UPLOADS, id + ".json"), part = join(UPLOADS, id + ".part");
     if (!existsSync(metaPath) || !existsSync(part)) return fail("upload not found", 404);
-    const meta = JSON.parse(await readFile(metaPath, "utf8"));
+    const meta = JSON.parse(await Bun.file(metaPath).text());
     const offset = Number(url.searchParams.get("offset") || 0);
     const buf = new Uint8Array(await req.arrayBuffer());
     if (buf.length > CHUNK) return fail("chunk too large", 400);
@@ -799,7 +1210,7 @@ async function handle(req: Request): Promise<Response> {
   if (method === "POST" && m) {
     const id = m[1], metaPath = join(UPLOADS, id + ".json"), part = join(UPLOADS, id + ".part");
     if (!existsSync(metaPath) || !existsSync(part)) return fail("upload not found", 404);
-    const meta = JSON.parse(await readFile(metaPath, "utf8")), b: any = await req.json().catch(() => ({}));
+    const meta = JSON.parse(await Bun.file(metaPath).text()), b: any = await req.json().catch(() => ({}));
     if ((await stat(part)).size !== Number(meta.size)) return fail("upload incomplete", 400);
     const phash = String(b.phash || "").slice(0, 64);
     const dup = findDuplicate(phash);
@@ -807,8 +1218,9 @@ async function handle(req: Request): Promise<Response> {
     const stored = `${id}_${meta.name}`, dest = join(MEDIA, stored);
     await rename(part, dest); await unlink(metaPath).catch(() => {});
     const size = (await stat(dest)).size;
-    const job = createJob({ filename: meta.name, stored, mime: meta.mime, size, topic: String(b.topic || ""), notes: String(b.notes || ""), duration: b.duration, width: b.width, height: b.height, phash });
+    const job = createJob({ filename: meta.name, stored, mime: meta.mime, size, topic: String(b.topic || ""), notes: String(b.notes || ""), duration: b.duration, width: b.width, height: b.height, phash, type_override: overrideFromBody(b), auto_flow: true });
     notify(`YTAuto ingested: ${meta.name} (job ${job.id})`);
+    kickAuto(400);
     return json(job);
   }
 
@@ -827,10 +1239,17 @@ async function handle(req: Request): Promise<Response> {
     }
     if (method === "PATCH") {
       const b: any = await req.json().catch(() => ({}));
+      const cur: any = db.query("SELECT * FROM jobs WHERE id=?").get(id);
+      if (!cur) return fail("not found", 404);
       const cols: string[] = [], vals: any[] = [];
       const limits: Record<string, number> = { title: 100, description: 5000, topic: 300, notes: 5000, category_id: 5, visibility: 10, publish_at: 40, playlist_id: 40 };
       for (const [k, lim] of Object.entries(limits)) if (k in b) { cols.push(`${k}=?`); vals.push(String(b[k]).slice(0, lim)); }
       if (Array.isArray(b.tags)) { cols.push("tags_json=?"); vals.push(JSON.stringify(b.tags.slice(0, 15).map((x: any) => String(x).slice(0, 50)))); }
+      if ("type_override" in b || typeof b.is_short === "boolean") {
+        const ov = "type_override" in b ? normType(b.type_override) : (b.is_short ? "short" : "long");
+        cols.push("type_override=?"); vals.push(ov);
+        cols.push("is_short=?"); vals.push(resolveShort(ov, Number(cur.duration || 0), Number(cur.width || 0), Number(cur.height || 0)) ? 1 : 0);
+      }
       if (!cols.length) return fail("nothing to update");
       cols.push("updated=?"); vals.push(Date.now() / 1000, id);
       db.query(`UPDATE jobs SET ${cols.join(",")} WHERE id=?`).run(...vals);
@@ -846,9 +1265,11 @@ async function handle(req: Request): Promise<Response> {
     try {
       if (action === "analyze") {
         const b: any = await req.json().catch(() => ({}));
-        const d = Number(b.duration || 0), w = Number(b.width || 0), h = Number(b.height || 0), short = isShort(d, w, h);
+        const d = Number(b.duration || 0), w = Number(b.width || 0), h = Number(b.height || 0);
+        const short = resolveShort(row.type_override || "", d, w, h);
         db.query("UPDATE jobs SET duration=?,width=?,height=?,is_short=?,status=CASE WHEN status='ingested' THEN 'analyzed' ELSE status END,updated=? WHERE id=?").run(d, w, h, short ? 1 : 0, Date.now() / 1000, id);
         log(`analyzed: ${short ? "Short" : "Long-form"} ${Math.round(d)}s ${w}x${h}`, id);
+        kickAuto(300);
       } else if (action === "generate") {
         const b: any = await req.json().catch(() => ({}));
         if (b.topic) db.query("UPDATE jobs SET topic=?, updated=? WHERE id=?").run(String(b.topic).slice(0, 300), Date.now() / 1000, id);
@@ -943,6 +1364,8 @@ async function handle(req: Request): Promise<Response> {
     if ("threshold" in b) { const n = Number(b.threshold); kvSet("threshold", String(Math.max(0, Math.min(100, Number.isFinite(n) ? n : 70)))); }
     if ("blocked_words" in b) kvSet("blocked_words", String(b.blocked_words || "").slice(0, 1000));
     if ("region" in b) kvSet("region", String(b.region || "US").toUpperCase().slice(0, 2));
+    if ("auto_publish" in b) kvSet("auto_publish", b.auto_publish ? "1" : "0");
+    if ("auto_publish" in b && b.auto_publish) kickAuto(100);
     return json(state());
   }
 
@@ -950,39 +1373,96 @@ async function handle(req: Request): Promise<Response> {
     if (!authed(req)) return fail("auth required", 401);
     const isMedia = p.startsWith("/media/");
     const name = basename(decodeURIComponent(p.slice(isMedia ? 7 : 8))), file = join(isMedia ? MEDIA : THUMBS, name);
-    return existsSync(file) ? new Response(Bun.file(file), { headers: { "Cache-Control": "private, max-age=3600" } }) : fail("not found", 404);
+    const cache = isMedia ? "private, max-age=3600" : "private, no-cache";
+    return existsSync(file) ? new Response(Bun.file(file), { headers: { "Cache-Control": cache } }) : fail("not found", 404);
   }
   if (method === "GET") return serveStatic(p);
   return fail("not found", 404);
 }
 
-// Async auto-mode tick: never blocks request handling; one job at a time.
-let autoBusy = false;
-setInterval(async () => {
-  if (autoBusy || kvGet("auto") !== "1" || kvGet("kill") === "1") return;
+// Async background worker: uploads auto-flow (generate → public publish) + optional legacy auto mode.
+// Never blocks request handling; one heavy step at a time.
+let autoBusy = false, autoKickTimer: any = null;
+function kickAuto(ms = 600) {
+  if (autoKickTimer) return;
+  autoKickTimer = setTimeout(() => { autoKickTimer = null; autoTick().catch(() => {}); }, Math.max(100, ms));
+  autoKickTimer?.unref?.();
+}
+async function autoTick() {
+  if (autoBusy || kvGet("kill") === "1") return;
   autoBusy = true;
   try {
-    let row: any = db.query("SELECT * FROM jobs WHERE status='analyzed' ORDER BY id LIMIT 1").get();
-    if (row) {
-      const region = (kvGet("region", "US") || "US").toUpperCase().slice(0, 2);
-      let cached: any = null;
-      try { cached = JSON.parse(kvGet(`research:${region}`, "{}")); } catch {}
-      if (!cached || !cached.ts || Date.now() / 1000 - cached.ts > 6 * 3600) {
-        try { await research(region, row.topic || ""); } catch (e: any) { log("auto research skipped: " + String(e.message || e), row.id, "error"); }
-      }
-      db.query("UPDATE jobs SET status='researched', updated=? WHERE id=? AND status='analyzed'").run(Date.now() / 1000, row.id);
-      log("researched (auto)", row.id);
+    // 1) Upload auto-flow: metadata generation is automatic. Jobs still waiting for browser metadata
+    // (share target / Photos import) get a short grace so Shorts detection is not guessed wrong.
+    const ingestGrace = Date.now() / 1000 - 15;
+    let row: any = db.query(
+      "SELECT * FROM jobs WHERE auto_flow=1 AND video_id='' AND error='' AND retry_at=0 AND " +
+      "(status IN ('analyzed','researched') OR (status='ingested' AND (type_override!='' OR updated<=?))) ORDER BY id LIMIT 1"
+    ).get(ingestGrace);
+    if (row && !busy.has(row.id)) {
+      busy.add(row.id);
+      try { await generateFor(row.id); }
+      catch (e: any) {
+        db.query("UPDATE jobs SET error=?, updated=? WHERE id=?").run(String(e.message || e).slice(0, 500), Date.now() / 1000, row.id);
+        log("auto generate failed: " + String(e.message || e), row.id, "error");
+      } finally { busy.delete(row.id); }
+      kickAuto(500);
       return;
     }
-    row = db.query("SELECT id FROM jobs WHERE status='researched' ORDER BY id LIMIT 1").get();
-    if (row && !busy.has(row.id)) { busy.add(row.id); try { await generateFor(row.id); } finally { busy.delete(row.id); } return; }
-    if (process.env.YTAUTO_AUTO_PUBLISH === "1") {
-      const j: any = db.query("SELECT id FROM jobs WHERE status IN ('generated','thumbnailed','scheduled') AND video_id='' AND confidence>=? AND error='' ORDER BY id LIMIT 1").get(Number(kvGet("threshold", "70")));
-      if (j && !busy.has(j.id)) { busy.add(j.id); try { await publishJob(j.id); } catch (e: any) { log("auto publish failed: " + String(e.message || e), j.id, "error"); } finally { busy.delete(j.id); } }
+    // 2) Upload auto-flow: publish PUBLIC automatically (small grace period so browser thumbnail lands first).
+    if (autoPublishEnabled()) {
+      const grace = Date.now() / 1000 - 5;
+      row = db.query("SELECT id FROM jobs WHERE auto_flow=1 AND video_id='' AND status IN ('generated','thumbnailed','scheduled') AND error='' AND retry_at=0 AND updated<=? ORDER BY id LIMIT 1").get(grace);
+      if (row && !busy.has(row.id)) {
+        db.query("UPDATE jobs SET visibility=CASE WHEN publish_at!='' THEN 'private' ELSE 'public' END WHERE id=?").run(row.id);
+        busy.add(row.id);
+        try { await publishJob(row.id, {}); }
+        catch (e: any) { log("auto publish failed: " + String(e.message || e), row.id, "error"); }
+        finally { busy.delete(row.id); }
+        kickAuto(400);
+        return;
+      }
+    }
+    // 3) Legacy global auto mode for non-upload jobs (manual queue / research).
+    if (kvGet("auto") === "1") {
+      row = db.query("SELECT * FROM jobs WHERE auto_flow=0 AND status='analyzed' AND error='' ORDER BY id LIMIT 1").get();
+      if (row) {
+        const region = (kvGet("region", "US") || "US").toUpperCase().slice(0, 2);
+        let cached: any = null;
+        try { cached = JSON.parse(kvGet(`research:${region}`, "{}")); } catch {}
+        if (!cached || !cached.ts || Date.now() / 1000 - cached.ts > 6 * 3600) {
+          try { await research(region, row.topic || ""); } catch (e: any) { log("auto research skipped: " + String(e.message || e), row.id, "error"); }
+        }
+        db.query("UPDATE jobs SET status='researched', updated=? WHERE id=? AND status='analyzed'").run(Date.now() / 1000, row.id);
+        log("researched (auto)", row.id);
+        kickAuto(300);
+        return;
+      }
+      row = db.query("SELECT id FROM jobs WHERE auto_flow=0 AND status='researched' AND error='' ORDER BY id LIMIT 1").get();
+      if (row && !busy.has(row.id)) {
+        busy.add(row.id);
+        try { await generateFor(row.id); }
+        catch (e: any) {
+          db.query("UPDATE jobs SET error=?, updated=? WHERE id=?").run(String(e.message || e).slice(0, 500), Date.now() / 1000, row.id);
+          log("auto generate failed: " + String(e.message || e), row.id, "error");
+        } finally { busy.delete(row.id); }
+        kickAuto(300);
+        return;
+      }
+      if (autoPublishEnabled()) {
+        const j: any = db.query("SELECT id FROM jobs WHERE auto_flow=0 AND status IN ('generated','thumbnailed','scheduled') AND video_id='' AND confidence>=? AND error='' AND retry_at=0 ORDER BY id LIMIT 1").get(Number(kvGet("threshold", "70")));
+        if (j && !busy.has(j.id)) {
+          busy.add(j.id);
+          try { await publishJob(j.id, {}); }
+          catch (e: any) { log("auto publish failed: " + String(e.message || e), j.id, "error"); }
+          finally { busy.delete(j.id); }
+        }
+      }
     }
   } catch (e: any) { log("auto: " + String(e.message || e), 0, "error"); }
   finally { autoBusy = false; }
-}, 15000);
+}
+setInterval(() => { autoTick().catch(() => {}); }, 10000);
 
 // Hydrate OAuth scope info on boot (best-effort; also refreshes a stale env refresh token once).
 if (!kvGet("oauth:scopes") && (process.env.YOUTUBE_REFRESH_TOKEN || kvGet("oauth:refresh_token"))) accessToken().catch(() => {});
@@ -992,9 +1472,10 @@ const port = Number(process.env.YTAUTO_PORT || process.env.PORT || 8787);
 // Auto-retry uploads that hit YouTube's daily quota (midnight PT) or channel limit (24h).
 async function processRetries() {
   if (kvGet("kill", "0") === "1") return;
-  const due = db.query("SELECT id FROM jobs WHERE retry_at>0 AND retry_at<=? AND video_id='' ORDER BY retry_at LIMIT 5").all(Date.now() / 1000) as any[];
+  const due = db.query("SELECT id, auto_flow FROM jobs WHERE retry_at>0 AND retry_at<=? AND video_id='' ORDER BY retry_at LIMIT 5").all(Date.now() / 1000) as any[];
   for (const row of due) {
     if (busy.has(row.id)) continue;
+    if (row.auto_flow && !autoPublishEnabled()) continue;
     busy.add(row.id);
     db.query("UPDATE jobs SET retry_at=0 WHERE id=?").run(row.id);
     log("auto-retry upload", row.id);

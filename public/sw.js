@@ -1,7 +1,7 @@
-const CACHE = "ytauto-v11";
+const CACHE = "ytauto-v14";
 const SHARE_CACHE = "ytauto-share-status";
 const SHARE_KEY = "/__share_status";
-const SHELL = ["/", "/styles.css", "/app.js", "/manifest.webmanifest", "/icon.svg", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png", "/fonts/fredoka-latin.woff2", "/fonts/nunito-sans-latin.woff2"];
+const SHELL = ["/", "/styles.css", "/app.js", "/manifest.webmanifest", "/icon.svg", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png", "/logo-tile.webm", "/logo-tile.webp", "/channel-avatar.svg", "/fonts/fredoka-latin.woff2", "/fonts/nunito-sans-latin.woff2"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

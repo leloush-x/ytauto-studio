@@ -1,6 +1,6 @@
 # web — YTAuto Bun server module
 
-Single-file Bun 1.5 server (`web/server.ts`): serves `public/`, JSON API, SQLite store, OAuth/Analytics/Photos integration, spawns the Blood worker. No framework, no build step.
+Single-file Bun server (`web/server.ts`): serves `public/` with `Bun.serve`/`Bun.file`, JSON API, `bun:sqlite` store, OAuth/Analytics/Photos integration, and spawns the Blood worker with `Bun.spawn`. Uses `Bun.CryptoHasher`, `Bun.write`, Web Crypto random values, and a small Bun-native env loader. No framework, no build step.
 
 ## Run
 ```bash
@@ -44,10 +44,10 @@ When `YTAUTO_PASSWORD` is set, all `/api/*` routes except `/api/login` and `/api
 - `usage` — ts, kind (`upload`/`playlist`/`captions`/`research`/`analytics`/`transcribe`), units, job_id, note; daily totals from UTC midnight
 - `kv` — settings defaults, `research:<REGION>`, `ai_cache:<sha256>`, `oauth:refresh_token`, `oauth:scopes`, `oauth:state:<hex>`, `analytics:latest`
 - `logs` — ts, job_id, level, msg
-- `publicJob` exposes `tags`, `variants`, `is_short`, `quota_units`, `has_captions`, `media_url`, `thumb_url`; hides raw captions.
+- `publicJob` exposes `tags`, `variants`, `is_short`, `quota_units`, `has_captions`, `media_url`, cache-busted `thumb_url` (`/thumbs/<file>?v=<updated>`); hides raw captions. `/thumbs/*` served `private, no-cache`; media `private, max-age=3600`.
 
 ## Worker invocation & AI racing
-`runWorker(cmd, input, timeoutMs, signal)`: writes input JSON mode `0600` to `data/tmp/`, spawns `YTAUTO_WORKER <cmd> <tmp>`, parses last stdout line, kills on abort/timeout (default 180 s, upload 1 h), removes tmp. `aiCandidates()` round-robins keys across providers (Groq, Gemini, NVIDIA, OpenRouter, Cerebras). `raceGenerate` runs up to 5 candidates in parallel (`Promise.any`), aborts losers on first success, cools a failed batch 60 s, then tries the next key wave. If none succeed, local template worker call. Successful non-local results cached 24 h by `sha256(topic, notes, is_short, research, transcript)`. `pickTitle` scores variants locally (30–70 chars, number, topic words, hook words, punctuation, all-caps penalty). `generateFor` applies threshold + blocked words → `review`, logs provider/model, sets scheduled if `publish_at`. Local quota ledger records upload (1600), playlist (50), captions (400), research (1), analytics (1), transcribe (0), including failed upload attempts.
+`runWorker(cmd, input, timeoutMs, signal)`: writes input JSON mode `0600` to `data/tmp/`, spawns `YTAUTO_WORKER <cmd> <tmp>` with `Bun.spawn` (piped stdout/stderr, `exited` promise), parses last stdout line, kills on abort/timeout (default 180 s, upload 1 h), removes tmp. `aiCandidates()` round-robins keys across providers (Groq, Gemini, NVIDIA, OpenRouter, Cerebras). `raceGenerate` runs up to 5 candidates in parallel (`Promise.any`), aborts losers on first success, cools a failed batch 60 s, then tries the next key wave. If none succeed, local template worker call. Successful non-local results cached 24 h by `sha256(topic, notes, is_short, research, transcript)`. `pickTitle` scores variants locally (30–70 chars, number, topic words, hook words, punctuation, all-caps penalty). `generateFor` applies threshold + blocked words → `review`, logs provider/model, sets scheduled if `publish_at`. Local quota ledger records upload (1600), playlist (50), captions (400), research (1), analytics (1), transcribe (0), including failed upload attempts.
 
 ## OAuth / scopes / analytics
 `accessToken()` refreshes via kv refresh token or env; caches access token; stores scopes from token response or `tokeninfo`. Boot hydrates scopes if missing. `YT_SCOPES` = youtube, youtube.force-ssl, youtube.upload; optional extra scopes analytics + photospicker on `/api/oauth/start`. Existing youtube scopes can call Analytics reports (verified live). CTR/impressions are not accepted by the API (`Unknown identifier (impressions)`). Photos Picker requires re-consent with `photospicker.mediaitems.readonly`.
